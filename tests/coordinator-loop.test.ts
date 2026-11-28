@@ -1420,7 +1420,9 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
      */
     const say = async (night: Night, text: string): Promise<void> => {
       night.coordinator.submit(textMsg(text));
-      await vi.waitFor(() => expect(night.processed).toContain(text));
+      // A fake exchange settles within a millisecond or so; the 50 ms default poll would only park
+      // the case. Same wait for the same condition, same 1000 ms timeout.
+      await vi.waitFor(() => expect(night.processed).toContain(text), { interval: 1 });
       await new Promise((resolve) => setTimeout(resolve, 0));
     };
 
