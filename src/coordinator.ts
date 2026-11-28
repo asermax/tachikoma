@@ -645,7 +645,8 @@ export class Coordinator {
    * recovery after a restart, the lazy backstop, an explicit close) makes the tick a no-op, so the
    * nightly cron runs at most one close pipeline per local day: the trunk opened after that close
    * stays live until the next night's tick extracts it. Only this trigger reads the record — the
-   * other close paths always run.
+   * other close paths always run. A record that cannot be read as a date is treated as none: the
+   * trunk closes, and that close overwrites the record.
    */
   async closeTrunkIfDue(): Promise<void> {
     if (this.active == null || this.exchanging) {
@@ -662,15 +663,21 @@ export class Coordinator {
     // trunk opened after it.
     const lastCloseAt = this.trunkState.getLastCloseAt();
 
-    if (
-      lastCloseAt != null &&
-      localDay(() => new Date(lastCloseAt), this.timezone) === localDay(this.now, this.timezone)
-    ) {
-      this.log.info(
-        { lastCloseAt, day: this.active.day, sessionFile: this.active.sessionFile },
-        "nightly close skipped — a trunk already closed today",
-      );
-      return;
+    if (lastCloseAt != null) {
+      const lastClose = new Date(lastCloseAt);
+
+      if (Number.isNaN(lastClose.getTime())) {
+        // The record is advisory: a value that cannot be read as a date must not take the nightly
+        // close down with it (`localDay` rejects an invalid date). Treated as none — and warned,
+        // since a silent fallback would hide the corruption — the close below overwrites it.
+        this.log.warn({ lastCloseAt }, "last trunk close record is unreadable — treated as none");
+      } else if (localDay(() => lastClose, this.timezone) === localDay(this.now, this.timezone)) {
+        this.log.info(
+          { lastCloseAt, day: this.active.day, sessionFile: this.active.sessionFile },
+          "nightly close skipped — a trunk already closed today",
+        );
+        return;
+      }
     }
 
     // No exchange follows, so surface the close on a dedicated lifecycle message that persists

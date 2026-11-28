@@ -1284,6 +1284,8 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       processed: string[];
       /** The attached channel's lifecycle message; each close ends it with one "Trunk closed" line. */
       lifecycleStatus: Mock<(text: string, fresh?: boolean) => Promise<void>>;
+      /** The coordinator's logger, faked structurally. */
+      log: Logger;
       pipelineRuns: () => number;
       /** The trunk this process last used `file` for: one it opened, or one it reopened. */
       trunkAt: (file: string) => Trunk | undefined;
@@ -1360,7 +1362,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       });
 
       const lifecycleStatus = vi.fn(async (_text: string, _fresh?: boolean) => {});
-      const { coordinator, trunkState } = makeCoordinator(
+      const { coordinator, trunkState, log } = makeCoordinator(
         db,
         agent,
         regs,
@@ -1383,6 +1385,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         trunks: opened,
         processed,
         lifecycleStatus,
+        log,
         pipelineRuns: () => pipelineRuns,
         trunkAt: (file) => trunks.get(file),
         setClock: (iso) => {
@@ -1597,6 +1600,31 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       expect(live?.session.dispose).not.toHaveBeenCalled();
       expect(night.pipelineRuns()).toBe(1);
       expect(night.trunkState.getActive()?.sessionFile).toBe(live?.file);
+
+      await stop();
+    });
+
+    it("treats a close record that cannot be read as a date as none — and the close overwrites it", async () => {
+      const night = await createNight({ timezone: "UTC", at: "2026-06-15T04:00:00Z" });
+      night.trunkState.recordClose("not a date");
+      attach(night);
+      const stop = startLoop(night.coordinator);
+      await say(night, "hello");
+      const live = night.trunks[0];
+
+      // Without the guard the tick throws: an invalid date cannot be formatted as a local day.
+      await night.coordinator.closeTrunkIfDue();
+
+      expect(live?.session.dispose).toHaveBeenCalledTimes(1);
+      expect(night.pipelineRuns()).toBe(1);
+      // Self-healing: the close wrote a readable record over the unreadable one.
+      expect(night.trunkState.getLastCloseAt()).toBe("2026-06-15T04:00:00.000Z");
+      // Never a silent fallback.
+      expect(night.log.warn).toHaveBeenCalledTimes(1);
+      expect(night.log.warn).toHaveBeenCalledWith(
+        { lastCloseAt: "not a date" },
+        "last trunk close record is unreadable — treated as none",
+      );
 
       await stop();
     });
