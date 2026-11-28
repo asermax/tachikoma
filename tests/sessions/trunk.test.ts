@@ -198,8 +198,8 @@ describe("TrunkState pointer + unclosed index", () => {
     trunk.recordClose("2026-06-16T04:00:00.000Z");
     expect(trunk.getLastCloseAt()).toBe("2026-06-16T04:00:00.000Z");
 
-    // The record is bookkeeping, not trunk identity: writing it touches neither the pointer nor the
-    // index, and clearing those leaves it in place.
+    // The record is bookkeeping, not trunk identity: writing it touches neither the pointer nor
+    // the index.
     expect(trunk.getActive()).toBeNull();
     expect(trunk.listUnclosed()).toEqual([]);
   });
