@@ -1283,7 +1283,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       /** User texts of the exchanges that ran, in order. */
       processed: string[];
       /** The attached channel's lifecycle message; each close ends it with one "Trunk closed" line. */
-      lifecycleStatus: Mock<(text: string, fresh?: boolean) => Promise<void>>;
+      lifecycleStatus: Mock<NonNullable<Channel["lifecycleStatus"]>>;
       /** The coordinator's logger, faked structurally. */
       log: Logger;
       pipelineRuns: () => number;
@@ -1310,15 +1310,8 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
     }): Promise<Night> => {
       let current = new Date(options.at);
 
-      const staleFile = join(dir, "yesterday.jsonl");
-      const stale = makeTrunk(staleFile);
-      const trunks = new Map<string, Trunk>();
+      const byFile = new Map<string, Trunk>();
       const opened: Trunk[] = [];
-
-      if (options.staleDay != null) {
-        await writeFile(staleFile, "");
-        trunks.set(staleFile, stale);
-      }
 
       const agent = {
         open: vi.fn(async (openedBy?: { sessionFile?: string }) => {
@@ -1327,16 +1320,16 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
           const file = openedBy?.sessionFile;
 
           if (file != null) {
-            const trunk = trunks.get(file) ?? makeTrunk(file);
+            const trunk = byFile.get(file) ?? makeTrunk(file);
 
-            trunks.set(file, trunk);
+            byFile.set(file, trunk);
             return trunk.session;
           }
 
           const trunk = makeTrunk(join(dir, `trunk-${opened.length + 1}.jsonl`));
 
           await writeFile(trunk.file, "");
-          trunks.set(trunk.file, trunk);
+          byFile.set(trunk.file, trunk);
           opened.push(trunk);
 
           return trunk.session;
@@ -1361,7 +1354,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         },
       });
 
-      const lifecycleStatus = vi.fn(async (_text: string, _fresh?: boolean) => {});
+      const lifecycleStatus = vi.fn<NonNullable<Channel["lifecycleStatus"]>>(async () => {});
       const { coordinator, trunkState, log } = makeCoordinator(
         db,
         agent,
@@ -1370,9 +1363,14 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         options.timezone,
       );
 
+      let stale: Trunk | null = null;
+
       if (options.staleDay != null) {
+        stale = makeTrunk(join(dir, "yesterday.jsonl"));
+        await writeFile(stale.file, "");
+        byFile.set(stale.file, stale);
         trunkState.promoteToActive({
-          sessionFile: staleFile,
+          sessionFile: stale.file,
           day: options.staleDay,
           openedAt: options.at,
         });
@@ -1381,13 +1379,13 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       return {
         coordinator,
         trunkState,
-        stale: options.staleDay != null ? stale : null,
+        stale,
         trunks: opened,
         processed,
         lifecycleStatus,
         log,
         pipelineRuns: () => pipelineRuns,
-        trunkAt: (file) => trunks.get(file),
+        trunkAt: (file) => byFile.get(file),
         setClock: (iso) => {
           current = new Date(iso);
         },
@@ -1398,15 +1396,15 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
     const closedMessages = (night: Night): number =>
       night.lifecycleStatus.mock.calls.filter(([text]) => text === "Trunk closed").length;
 
-    /** Attach a channel whose lifecycle message is observable. */
-    const attach = (night: Night): void => {
+    /**
+     * Attach the channel with the observable lifecycle message and run the coordinator loop until the
+     * returned stop aborts and awaits it.
+     */
+    const start = (night: Night): (() => Promise<void>) => {
       night.coordinator.attachChannel(createChannel({ lifecycleStatus: night.lifecycleStatus }));
-    };
 
-    /** Run the coordinator loop until the returned stop aborts and awaits it. */
-    const startLoop = (coordinator: Coordinator): (() => Promise<void>) => {
       const controller = new AbortController();
-      const loop = coordinator.run(controller.signal);
+      const loop = night.coordinator.run(controller.signal);
 
       return async () => {
         controller.abort();
@@ -1445,8 +1443,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       await night.coordinator.recoverStaleTrunks();
       expect(night.stale?.session.dispose).toHaveBeenCalledTimes(1);
 
-      attach(night);
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
 
       // 01:26: the next message opens a fresh trunk for today.
       night.setClock("2026-11-28T04:26:00Z");
@@ -1482,9 +1479,8 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         at: "2026-06-15T01:11:00Z",
         staleDay: "2026-06-14",
       });
-      attach(first);
       await first.coordinator.recoverStaleTrunks();
-      const stopFirst = startLoop(first.coordinator);
+      const stopFirst = start(first);
       first.setClock("2026-06-15T01:26:00Z");
       await say(first, "before the restart");
       const live = first.trunks[0];
@@ -1492,9 +1488,8 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
 
       // Process 2 (02:00): nothing of process 1 is in memory, only the database is shared.
       const second = await createNight({ timezone: "UTC", at: "2026-06-15T02:00:00Z" });
-      attach(second);
       await second.coordinator.recoverStaleTrunks();
-      const stopSecond = startLoop(second.coordinator);
+      const stopSecond = start(second);
       await say(second, "after the restart");
 
       // The same trunk reopened, on a session this process made for the file.
@@ -1515,8 +1510,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
       // After a quiet day the first message at 01:26 opens a trunk that the 04:00 cron closes that
       // same night: the rule is keyed on a recorded close, not on how old the trunk is.
       const night = await createNight({ timezone: "UTC", at: "2026-06-15T01:26:00Z" });
-      attach(night);
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
       await say(night, "first message of the day");
       const live = night.trunks[0];
 
@@ -1535,9 +1529,8 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         at: "2026-06-14T09:00:00Z",
         staleDay: "2026-06-13",
       });
-      attach(night);
       await night.coordinator.recoverStaleTrunks();
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
       night.setClock("2026-06-14T10:00:00Z");
       await say(night, "a full day of conversation");
       const live = night.trunks[0];
@@ -1554,8 +1547,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
     it("compares the close's local date in the configured timezone (an evening close is the previous day's at the next 04:00 tick)", async () => {
       // 21:00 on the 28th in Córdoba.
       const night = await createNight({ timezone: CORDOBA, at: "2026-11-29T00:00:00Z" });
-      attach(night);
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
       await say(night, "that evening");
       const evening = night.trunks[0];
 
@@ -1585,8 +1577,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
         at: "2026-06-15T02:00:00Z",
         staleDay: "2026-06-14",
       });
-      attach(night);
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
 
       // The first message finds yesterday's trunk still active and closes it lazily before opening
       // today's.
@@ -1607,8 +1598,7 @@ describe("Coordinator.closeTrunkIfDue (nightly close trigger)", () => {
     it("treats a close record that cannot be read as a date as none — and the close overwrites it", async () => {
       const night = await createNight({ timezone: "UTC", at: "2026-06-15T04:00:00Z" });
       night.trunkState.recordClose("not a date");
-      attach(night);
-      const stop = startLoop(night.coordinator);
+      const stop = start(night);
       await say(night, "hello");
       const live = night.trunks[0];
 
