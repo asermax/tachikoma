@@ -1,3 +1,11 @@
+## [3.84.5](https://github.com/asermax/tachikoma/compare/v3.84.4...v3.84.5) (2026-11-28)
+
+
+### Bug Fixes
+
+* **coordinator:** run the nightly trunk close at most once per day ([61ee0a7](https://github.com/asermax/tachikoma/commit/61ee0a7ef7fa48f75b550af559690ba556338ef0))
+* **coordinator:** treat an unreadable trunk close record as none ([6838edf](https://github.com/asermax/tachikoma/commit/6838edfa92f9053a646534b47ba175c5764b531b))
+
 ## [3.84.4](https://github.com/asermax/tachikoma/compare/v3.84.3...v3.84.4) (2026-11-28)
 
 
