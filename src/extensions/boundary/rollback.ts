@@ -2,7 +2,7 @@ import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent
 
 import {
   branchEntriesSinceBase,
-  getBranchEntries,
+  isOnLeafPath,
   messageText,
   reseatLeaf,
 } from "../../agent/session-tree.ts";
@@ -53,10 +53,6 @@ export interface RollbackDeps {
 
 const NOOP_NOTICE = "ℹ️ Nothing to roll back.";
 
-/** Entry ids on the active leaf path (root→leaf), for on-path checks (KD5: the decision marker is read from the tree). */
-const leafPathIds = (session: AgentSession): Set<string> =>
-  new Set(getBranchEntries(session).map((entry) => entry.id));
-
 /** User-message entries strictly after `decisionPointId` on the leaf path — the immediacy signal. */
 const userMessagesSince = (session: AgentSession, decisionPointId: string): SessionEntry[] =>
   branchEntriesSinceBase(session, decisionPointId).filter(
@@ -92,11 +88,10 @@ const resolveDecisionPoint = (
     reversedSummaryId: null,
     restoredBaseId: null,
   });
-  const path = leafPathIds(session);
 
   if (decision.kind === "set-checkpoint") {
     // Case A: the checkpoint tip stayed on the live path (the tangent continued inline from it).
-    return path.has(decision.preDecisionLeafId)
+    return isOnLeafPath(session, decision.preDecisionLeafId)
       ? {
           decisionPointId: decision.preDecisionLeafId,
           reversedSummaryId: null,
@@ -111,7 +106,7 @@ const resolveDecisionPoint = (
     (candidate) => candidate.originalLeafId === decision.preDecisionLeafId,
   );
 
-  if (record == null || !path.has(record.summaryEntryId)) return none();
+  if (record == null || !isOnLeafPath(session, record.summaryEntryId)) return none();
 
   return {
     decisionPointId: record.summaryEntryId,

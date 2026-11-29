@@ -161,8 +161,10 @@ export const getBranchEntries = (session: AgentSession, fromId?: string): Sessio
   session.sessionManager.getBranch(fromId);
 
 /**
- * Whether `entryId` is the leaf or one of its ancestors. A reopened session's leaf is its last file
- * entry, so this tells whether that entry was written on the branch `entryId` anchors.
+ * Whether `entryId` is the leaf or one of its ancestors. Only a collapse (`branchWithSummary`) and
+ * `reseatLeaf` move the leaf, onto an existing entry; every other write appends at the leaf. So the
+ * last file entry is the live branch's tip unless it came after one of those moves, and this tells
+ * whether it was written on the branch `entryId` anchors.
  */
 export const isOnLeafPath = (session: AgentSession, entryId: string): boolean =>
   getBranchEntries(session).some((entry) => entry.id === entryId);
