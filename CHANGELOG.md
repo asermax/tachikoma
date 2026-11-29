@@ -1,3 +1,10 @@
+## [3.84.6](https://github.com/asermax/tachikoma/compare/v3.84.5...v3.84.6) (2026-11-29)
+
+
+### Bug Fixes
+
+* **sessions:** keep the live topic's turns across a same-day reopen ([e90d086](https://github.com/asermax/tachikoma/commit/e90d08691b57bc3e25861a0d9f05d7f4989022a7))
+
 ## [3.84.5](https://github.com/asermax/tachikoma/compare/v3.84.4...v3.84.5) (2026-11-28)
 
 
