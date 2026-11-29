@@ -81,6 +81,44 @@ const branchSummaryEntry = (
     fromHook: true,
   }) as unknown as SessionEntry;
 
+/** A `branch_summary` for a collapsed topic whose own turns end at `leafId`. */
+const topicSummary = (
+  id: string,
+  leafId: string,
+  baseId: string | null = null,
+  parentId: string | null = null,
+): SessionEntry =>
+  branchSummaryEntry(
+    id,
+    {
+      customType: BRANCH_SUMMARY,
+      branchId: "topic-x",
+      kind: "topic",
+      originalLeafId: leafId,
+      baseId,
+    },
+    parentId,
+  );
+
+/** A `branch_summary` for a folded tangent whose own turns end at `leafId`. */
+const tangentSummary = (
+  id: string,
+  leafId: string,
+  baseId: string,
+  parentId: string | null = null,
+): SessionEntry =>
+  branchSummaryEntry(
+    id,
+    {
+      customType: BRANCH_SUMMARY,
+      branchId: "tangent-x",
+      kind: "tangent",
+      originalLeafId: leafId,
+      baseId,
+    },
+    parentId,
+  );
+
 /** `entries` as one branch: each entry is a child of the one before it, as pi appends them. */
 const asBranch = (entries: SessionEntry[]): SessionEntry[] =>
   entries.map((entry, index) => ({ ...entry, parentId: entries[index - 1]?.id ?? null }));
@@ -251,26 +289,17 @@ describe("openOrCreateTrunk", () => {
   const reopen = async (session: AgentSession): Promise<void> => {
     const trunk = new TrunkState(makeState());
     trunk.promoteToActive({ sessionFile: "/s/today.jsonl", day: "2026-06-15", openedAt: "t" });
+    const open = vi.fn().mockResolvedValue(session);
 
-    await openOrCreateTrunk(
-      {
-        agent: { open: vi.fn().mockResolvedValue(session) },
-        trunk,
-        now: () => new Date(),
-        timezone: "UTC",
-      },
+    const result = await openOrCreateTrunk(
+      { agent: { open }, trunk, now: () => new Date(), timezone: "UTC" },
       "2026-06-15",
     );
-  };
 
-  /** The record of a collapsed topic whose own turns end at `originalLeafId`. */
-  const topicSummary = (id: string, originalLeafId: string, baseId: string | null): SessionEntry =>
-    branchSummaryEntry(id, {
-      customType: BRANCH_SUMMARY,
-      branchId: id,
-      originalLeafId,
-      baseId,
-    });
+    // Today's file is opened again; no fresh trunk is created.
+    expect(open).toHaveBeenCalledWith({ sessionFile: "/s/today.jsonl" });
+    expect(result.isNew).toBe(false);
+  };
 
   it("creates a fresh trunk and promotes it (invariant order) when no pointer exists", async () => {
     const order: string[] = [];
@@ -333,13 +362,7 @@ describe("openOrCreateTrunk", () => {
     const first = messageEntry();
     const summary = topicSummary("sum-1", first.id, null);
     const session = makeSession("/s/today.jsonl", asBranch([first, summary]));
-    writeBoomerangState(session, {
-      currentTopicBaseId: "sum-1",
-      lastDecision: "shift",
-      relatedBranchId: null,
-      checkpointId: null,
-      lastAutoDecision: null,
-    });
+    setCurrentTopicBase(session, "sum-1");
     const bookkeeping = session._leaf();
 
     await reopen(session);
@@ -390,13 +413,7 @@ describe("openOrCreateTrunk", () => {
         topicSummary("sum-2", second.id, "sum-1"),
       ]),
     );
-    writeBoomerangState(session, {
-      currentTopicBaseId: "sum-1",
-      lastDecision: "shift",
-      relatedBranchId: null,
-      checkpointId: null,
-      lastAutoDecision: null,
-    });
+    setCurrentTopicBase(session, "sum-1");
     // A write on topic one's tip, beside the live branch, is the last entry in the file.
     session.sessionManager.branch(first.id);
     session.sessionManager.appendCustomEntry("probe-stray", {});
@@ -408,16 +425,22 @@ describe("openOrCreateTrunk", () => {
 
   it("falls back to the latest summary when no base is recorded", async () => {
     const first = messageEntry();
-    const asked = messageEntry();
+    const second = messageEntry();
     const stray = messageEntry();
     const session = makeSession("/s/today.jsonl", [
-      ...asBranch([first, topicSummary("sum-1", first.id, null), asked]),
+      ...asBranch([
+        first,
+        topicSummary("sum-1", first.id, null),
+        second,
+        topicSummary("sum-2", second.id, "sum-1"),
+      ]),
+      // Written on topic one's tip after the live topic had moved on.
       { ...stray, parentId: first.id },
     ]);
 
     await reopen(session);
 
-    expect(session._leaf()).toBe("sum-1");
+    expect(session._leaf()).toBe("sum-2");
   });
 
   it("counts a folded tangent as the base when no topic base is recorded", async () => {
@@ -428,17 +451,7 @@ describe("openOrCreateTrunk", () => {
     const session = makeSession("/s/today.jsonl", [
       main,
       { ...tangent, parentId: main.id },
-      branchSummaryEntry(
-        "tan-1",
-        {
-          customType: BRANCH_SUMMARY,
-          branchId: "tangent-1",
-          kind: "tangent",
-          originalLeafId: tangent.id,
-          baseId: main.id,
-        },
-        main.id,
-      ),
+      tangentSummary("tan-1", tangent.id, main.id, main.id),
       { ...resumed, parentId: "tan-1" },
       // Written on the parked tangent's tip after /back had resumed the main line.
       { ...stray, parentId: tangent.id },
@@ -660,24 +673,6 @@ describe("completion markers", () => {
 });
 
 describe("branch kind discriminator (DLT-181)", () => {
-  const topicSummary = (id: string, leafId: string, baseId: string | null = null): SessionEntry =>
-    branchSummaryEntry(id, {
-      customType: BRANCH_SUMMARY,
-      branchId: "topic-x",
-      kind: "topic",
-      originalLeafId: leafId,
-      baseId,
-    });
-
-  const tangentSummary = (id: string, leafId: string, baseId: string): SessionEntry =>
-    branchSummaryEntry(id, {
-      customType: BRANCH_SUMMARY,
-      branchId: "tangent-x",
-      kind: "tangent",
-      originalLeafId: leafId,
-      baseId,
-    });
-
   it("getBranchRecords excludes tangents and reversed summaries, keeping topic-N clean (KD3/KD6)", () => {
     const leaf1 = messageEntry();
     const tangentLeaf = messageEntry();

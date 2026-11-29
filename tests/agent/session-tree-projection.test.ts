@@ -2,8 +2,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, UserMessage } from "@earendil-works/pi-ai";
 import {
+  contentText,
   createAssistantMessageEventStream,
   getCurrentSystemMessage,
   getCurrentTools,
@@ -95,6 +96,8 @@ interface RequestContext {
 interface Trunk {
   session: AgentSession;
   file: () => string;
+  /** The entry the leaf sits on. */
+  tip: () => string;
   /** Send one user message and return the request it produced. */
   ask: (text: string) => Promise<RequestContext>;
   /** The production topic shift: collapse the live branch, then inject a related-branch pointer. */
@@ -141,21 +144,6 @@ const reply = (answeringModel: Model<Api>): AssistantMessage => ({
   timestamp: Date.now(),
 });
 
-const textOf = (content: unknown): string =>
-  Array.isArray(content)
-    ? content
-        .filter(
-          (block): block is { type: "text"; text: string } =>
-            block != null &&
-            typeof block === "object" &&
-            (block as { type?: unknown }).type === "text" &&
-            typeof (block as { text?: unknown }).text === "string",
-        )
-        .map((block) => block.text)
-        .join("\n")
-        .trim()
-    : "";
-
 /** Stand in for the provider: record the request's declarations, answer with one text block. */
 const recordingStream =
   (requests: RequestContext[]): AgentSession["agent"]["streamFunction"] =>
@@ -166,9 +154,9 @@ const recordingStream =
       tools: toolNames.length,
       toolNames,
       sections: Object.keys(system?.sections ?? {}).sort(),
-      userTexts: (context.messages as { role?: string; content?: unknown }[])
-        .filter((message) => message.role === "user")
-        .map((message) => textOf(message.content)),
+      userTexts: context.messages
+        .filter((message): message is UserMessage => message.role === "user")
+        .map((message) => contentText(message.content)),
     });
 
     const message = reply(streamModel);
@@ -264,6 +252,11 @@ const openTrunk = async (shape: Shape): Promise<Trunk> => {
       const file = session.sessionFile;
       if (file == null) throw new Error("the trunk session has no file");
       return file;
+    },
+    tip: () => {
+      const leaf = getLeafId(session);
+      if (leaf == null) throw new Error("the trunk has no leaf");
+      return leaf;
     },
     ask: async (text) => {
       await session.prompt(text);
@@ -445,12 +438,12 @@ describe("session-tree seam against pi's request projection", () => {
       await first.ask("I'll check the process tree once I'm back online.");
       const before = await first.ask("did that work");
       const file = first.file();
-      const tip = getLeafId(first.session);
+      const tip = first.tip();
       first.dispose();
 
       const reopened = await openTrunk(shape);
       // Before anything is asked, the leaf is the entry the trunk stopped on.
-      expect(getLeafId(reopened.session)).toBe(tip);
+      expect(reopened.tip()).toBe(tip);
       const after = await reopened.ask("Back online after a restart.");
 
       // The whole live branch is still in context, the exchange before the restart included.
@@ -478,9 +471,7 @@ describe("session-tree seam against pi's request projection", () => {
 
     // The turns the previous process could see are still in context, and the new turn extends them.
     expect(after.userTexts).toEqual([...before.userTexts, "Back online after a restart."]);
-    const leaf = getLeafId(reopened.session);
-    if (leaf == null) throw new Error("the trunk has no leaf");
-    const kinds = await pathKinds(file, leaf);
+    const kinds = await pathKinds(file, reopened.tip());
     expect(kinds.filter((kind) => kind === "user" || kind === "assistant")).toEqual([
       "user",
       "assistant",
@@ -510,8 +501,7 @@ describe("session-tree seam against pi's request projection", () => {
   it("does not continue a topic that /rollback reversed", async () => {
     const first = await openTrunk("plain");
     await first.ask("topic 1");
-    const preDecisionLeaf = getLeafId(first.session);
-    if (preDecisionLeaf == null) throw new Error("the trunk has no leaf");
+    const preDecisionLeaf = first.tip();
     const summary = await first.shift("topic-1");
     await first.ask("the triggering turn");
     // What /rollback leaves when it reverses the day's first shift: the leaf back on the tip before
@@ -537,8 +527,7 @@ describe("session-tree seam against pi's request projection", () => {
   it("returns the leaf to the base when the file's last entry sits on a collapsed branch", async () => {
     const trunk = await openTrunk("plain");
     await trunk.ask("topic 1");
-    const abandonedTip = getLeafId(trunk.session);
-    if (abandonedTip == null) throw new Error("the trunk has no leaf");
+    const abandonedTip = trunk.tip();
     await trunk.shift("topic-1");
     await trunk.ask("topic 2");
     // A write lands on the collapsed topic's tip and is the last entry in the file.
@@ -569,8 +558,7 @@ describe("session-tree seam against pi's request projection", () => {
     await first.ask("topic 1");
     await first.ask("topic 1, again");
     // The tip `/rollback` rewinds to: the leaf before the exchange that triggered the decision.
-    const preDecisionLeaf = getLeafId(first.session);
-    if (preDecisionLeaf == null) throw new Error("the trunk has no leaf");
+    const preDecisionLeaf = first.tip();
     await first.shift("topic-1");
     await first.ask("topic 2");
     first.dispose();
@@ -624,10 +612,7 @@ describe("session-tree seam against pi's request projection", () => {
     await trunk.ask("topic 2");
     await trunk.shift("topic-2");
 
-    const leaf = getLeafId(trunk.session);
-    if (leaf == null) throw new Error("the trunk has no leaf");
-
-    const kinds = await pathKinds(trunk.file(), leaf);
+    const kinds = await pathKinds(trunk.file(), trunk.tip());
     // From the day's declaration on: the summaries in order, then the boomerang snapshot the shift
     // wrote and the pointer it injected. No turn of either earlier topic is on the path a new topic
     // continues from.
