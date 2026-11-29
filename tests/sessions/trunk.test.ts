@@ -25,6 +25,7 @@ import {
   readBoomerangState,
   recordLastAutoDecision,
   setCheckpoint,
+  setCurrentTopicBase,
   TrunkState,
   writeBoomerangState,
 } from "../../src/sessions/trunk.ts";
@@ -64,11 +65,15 @@ const messageEntry = (): SessionEntry => {
   } as unknown as SessionEntry;
 };
 
-const branchSummaryEntry = (id: string, details: BranchSummaryDetails): SessionEntry =>
+const branchSummaryEntry = (
+  id: string,
+  details: BranchSummaryDetails,
+  parentId: string | null = null,
+): SessionEntry =>
   ({
     type: "branch_summary",
     id,
-    parentId: null,
+    parentId,
     timestamp: "2026-06-15T00:00:00.000Z",
     fromId: details.baseId ?? "root",
     summary: "summary",
@@ -76,12 +81,19 @@ const branchSummaryEntry = (id: string, details: BranchSummaryDetails): SessionE
     fromHook: true,
   }) as unknown as SessionEntry;
 
-// A fake AgentSession whose sessionManager exposes an append-only entries list, getEntry, getLeafId,
-// and a branch() that records the re-seated leaf. No LLM/prompt is ever involved.
+/** `entries` as one branch: each entry is a child of the one before it, as pi appends them. */
+const asBranch = (entries: SessionEntry[]): SessionEntry[] =>
+  entries.map((entry, index) => ({ ...entry, parentId: entries[index - 1]?.id ?? null }));
+
+// A fake AgentSession whose sessionManager exposes an append-only entries list linked by `parentId`,
+// getEntry, a getBranch() that walks those links, getLeafId, and a branch() that records the re-seated
+// leaf. No LLM/prompt is ever involved.
 const makeSession = (sessionFile: string | undefined, initial: SessionEntry[] = []) => {
   const entries = [...initial];
   let leafId: string | null = entries.length > 0 ? entries[entries.length - 1].id : null;
   let customCounter = 0;
+  const byId = (id: string | null | undefined): SessionEntry | undefined =>
+    id == null ? undefined : entries.find((entry) => entry.id === id);
 
   const appendCustom = (customType: string, data: unknown): string => {
     customCounter += 1;
@@ -103,11 +115,22 @@ const makeSession = (sessionFile: string | undefined, initial: SessionEntry[] = 
     refreshContext: vi.fn(),
     sessionManager: {
       getEntries: () => [...entries],
-      getEntry: (id: string) => entries.find((entry) => entry.id === id),
+      getEntry: (id: string) => byId(id),
       getLeafId: () => leafId,
-      branch: (id: string) => {
-        leafId = id;
+      getBranch: (fromId?: string) => {
+        const path: SessionEntry[] = [];
+        for (
+          let entry = byId(fromId === undefined ? leafId : fromId);
+          entry;
+          entry = byId(entry.parentId)
+        ) {
+          path.push(entry);
+        }
+        return path.reverse();
       },
+      branch: vi.fn((id: string) => {
+        leafId = id;
+      }),
       appendCustomEntry: appendCustom,
       branchFromId: () => leafId,
     },
@@ -224,6 +247,31 @@ describe("localDay", () => {
 });
 
 describe("openOrCreateTrunk", () => {
+  /** Reopen `session`'s file as today's trunk, the way `ensureTrunk` does after a restart. */
+  const reopen = async (session: AgentSession): Promise<void> => {
+    const trunk = new TrunkState(makeState());
+    trunk.promoteToActive({ sessionFile: "/s/today.jsonl", day: "2026-06-15", openedAt: "t" });
+
+    await openOrCreateTrunk(
+      {
+        agent: { open: vi.fn().mockResolvedValue(session) },
+        trunk,
+        now: () => new Date(),
+        timezone: "UTC",
+      },
+      "2026-06-15",
+    );
+  };
+
+  /** The record of a collapsed topic whose own turns end at `originalLeafId`. */
+  const topicSummary = (id: string, originalLeafId: string, baseId: string | null): SessionEntry =>
+    branchSummaryEntry(id, {
+      customType: BRANCH_SUMMARY,
+      branchId: id,
+      originalLeafId,
+      baseId,
+    });
+
   it("creates a fresh trunk and promotes it (invariant order) when no pointer exists", async () => {
     const order: string[] = [];
     const state = {
@@ -265,44 +313,26 @@ describe("openOrCreateTrunk", () => {
     expect(result.isNew).toBe(true);
   });
 
-  it("same-day reopen re-seats the leaf onto the current base, not the last file entry", async () => {
-    const base = messageEntry();
-    const summary = branchSummaryEntry("sum-1", {
-      customType: BRANCH_SUMMARY,
-      branchId: "topic-1",
-      originalLeafId: base.id,
-      baseId: null,
-    });
-    // A later entry exists after the summary; pi's open would seat the leaf here — we must not.
-    const strayLeaf = messageEntry();
+  it("same-day reopen keeps the leaf where the live branch left off", async () => {
+    const first = messageEntry();
+    const summary = topicSummary("sum-1", first.id, null);
+    const asked = messageEntry();
+    const answered = messageEntry();
+    // pi's open seats the leaf on the last file entry: the live topic's tip.
+    const session = makeSession("/s/today.jsonl", asBranch([first, summary, asked, answered]));
 
-    const session = makeSession("/s/today.jsonl", [base, summary, strayLeaf]);
-    expect(session._leaf()).toBe(strayLeaf.id);
+    await reopen(session);
 
-    const trunk = new TrunkState(makeState());
-    trunk.promoteToActive({ sessionFile: "/s/today.jsonl", day: "2026-06-15", openedAt: "t" });
-
-    const open = vi.fn().mockResolvedValue(session);
-
-    const result = await openOrCreateTrunk(
-      { agent: { open }, trunk, now: () => new Date(), timezone: "UTC" },
-      "2026-06-15",
-    );
-
-    expect(open).toHaveBeenCalledWith({ sessionFile: "/s/today.jsonl" });
-    expect(result.isNew).toBe(false);
-    expect(session._leaf()).toBe("sum-1");
+    expect(session._leaf()).toBe(answered.id);
+    // The leaf did not move, so nothing re-seated it or re-synced the transcript.
+    expect(session.sessionManager.branch).not.toHaveBeenCalled();
+    expect(session.refreshContext).not.toHaveBeenCalled();
   });
 
-  it("re-seats onto the boomerang snapshot base when present", async () => {
-    const base = messageEntry();
-    const summary = branchSummaryEntry("sum-1", {
-      customType: BRANCH_SUMMARY,
-      branchId: "topic-1",
-      originalLeafId: base.id,
-      baseId: null,
-    });
-    const session = makeSession("/s/today.jsonl", [base, summary]);
+  it("keeps the leaf on a shift's bookkeeping when the restart came before any turn", async () => {
+    const first = messageEntry();
+    const summary = topicSummary("sum-1", first.id, null);
+    const session = makeSession("/s/today.jsonl", asBranch([first, summary]));
     writeBoomerangState(session, {
       currentTopicBaseId: "sum-1",
       lastDecision: "shift",
@@ -310,17 +340,136 @@ describe("openOrCreateTrunk", () => {
       checkpointId: null,
       lastAutoDecision: null,
     });
+    const bookkeeping = session._leaf();
 
-    const trunk = new TrunkState(makeState());
-    trunk.promoteToActive({ sessionFile: "/s/today.jsonl", day: "2026-06-15", openedAt: "t" });
+    await reopen(session);
 
-    const open = vi.fn().mockResolvedValue(session);
-    await openOrCreateTrunk(
-      { agent: { open }, trunk, now: () => new Date(), timezone: "UTC" },
-      "2026-06-15",
-    );
+    expect(session._leaf()).toBe(bookkeeping);
+    expect(session.sessionManager.branch).not.toHaveBeenCalled();
+    expect(session.refreshContext).not.toHaveBeenCalled();
+  });
+
+  it("a trunk with no collapsed topic keeps the leaf where it is", async () => {
+    const first = messageEntry();
+    const second = messageEntry();
+    const session = makeSession("/s/today.jsonl", asBranch([first, second]));
+
+    await reopen(session);
+
+    expect(session._leaf()).toBe(second.id);
+    expect(session.sessionManager.branch).not.toHaveBeenCalled();
+    expect(session.refreshContext).not.toHaveBeenCalled();
+  });
+
+  it("re-seats onto the current base when the last file entry sits on a branch the live branch does not continue", async () => {
+    const first = messageEntry();
+    const summary = topicSummary("sum-1", first.id, null);
+    const asked = messageEntry();
+    const stray = messageEntry();
+    const session = makeSession("/s/today.jsonl", [
+      ...asBranch([first, summary, asked]),
+      // Written on the collapsed topic's tip after the live topic had moved on.
+      { ...stray, parentId: first.id },
+    ]);
+
+    await reopen(session);
 
     expect(session._leaf()).toBe("sum-1");
+    expect(session.refreshContext).toHaveBeenCalledTimes(1);
+  });
+
+  it("prefers the boomerang snapshot's base over the latest summary", async () => {
+    const first = messageEntry();
+    const second = messageEntry();
+    const session = makeSession(
+      "/s/today.jsonl",
+      asBranch([
+        first,
+        topicSummary("sum-1", first.id, null),
+        second,
+        topicSummary("sum-2", second.id, "sum-1"),
+      ]),
+    );
+    writeBoomerangState(session, {
+      currentTopicBaseId: "sum-1",
+      lastDecision: "shift",
+      relatedBranchId: null,
+      checkpointId: null,
+      lastAutoDecision: null,
+    });
+    // A write on topic one's tip, beside the live branch, is the last entry in the file.
+    session.sessionManager.branch(first.id);
+    session.sessionManager.appendCustomEntry("probe-stray", {});
+
+    await reopen(session);
+
+    expect(session._leaf()).toBe("sum-1");
+  });
+
+  it("falls back to the latest summary when no base is recorded", async () => {
+    const first = messageEntry();
+    const asked = messageEntry();
+    const stray = messageEntry();
+    const session = makeSession("/s/today.jsonl", [
+      ...asBranch([first, topicSummary("sum-1", first.id, null), asked]),
+      { ...stray, parentId: first.id },
+    ]);
+
+    await reopen(session);
+
+    expect(session._leaf()).toBe("sum-1");
+  });
+
+  it("counts a folded tangent as the base when no topic base is recorded", async () => {
+    const main = messageEntry();
+    const tangent = messageEntry();
+    const resumed = messageEntry();
+    const stray = messageEntry();
+    const session = makeSession("/s/today.jsonl", [
+      main,
+      { ...tangent, parentId: main.id },
+      branchSummaryEntry(
+        "tan-1",
+        {
+          customType: BRANCH_SUMMARY,
+          branchId: "tangent-1",
+          kind: "tangent",
+          originalLeafId: tangent.id,
+          baseId: main.id,
+        },
+        main.id,
+      ),
+      { ...resumed, parentId: "tan-1" },
+      // Written on the parked tangent's tip after /back had resumed the main line.
+      { ...stray, parentId: tangent.id },
+    ]);
+
+    await reopen(session);
+
+    expect(session._leaf()).toBe("tan-1");
+  });
+
+  it("does not continue a topic that /rollback reversed", async () => {
+    const first = messageEntry();
+    const answered = messageEntry();
+    const triggering = messageEntry();
+    const session = makeSession("/s/today.jsonl", [
+      ...asBranch([first, answered]),
+      topicSummary("sum-1", answered.id, null),
+      { ...triggering, parentId: "sum-1" },
+    ]);
+    // /rollback rewound to the tip before the shift and parked the topic as a side conversation. The
+    // shift it reversed was the day's first, so no base sits below the restored branch.
+    session.sessionManager.branch(answered.id);
+    markReversed(session, "sum-1");
+    setCurrentTopicBase(session, null);
+    const restoredTip = session._leaf();
+    vi.mocked(session.sessionManager.branch).mockClear();
+
+    await reopen(session);
+
+    expect(session._leaf()).toBe(restoredTip);
+    expect(session.sessionManager.branch).not.toHaveBeenCalled();
   });
 
   it("creates fresh when the pointer day matches but the file is gone", async () => {

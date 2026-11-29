@@ -8,6 +8,7 @@ import {
   type BranchSummaryDetails,
   enumerateEntries,
   getEntry,
+  isOnLeafPath,
   reseatLeaf,
 } from "../agent/session-tree.ts";
 import type { KeyValueState } from "../db/state.ts";
@@ -221,13 +222,8 @@ export interface OpenTrunkResult {
 }
 
 /**
- * Open today's trunk or create a fresh one.
- *
- * Same-day reopen re-seats the leaf onto the current base: pi's `SessionManager.open` sets the leaf to
- * the LAST file entry, not the active branch tip, so after a restart the next turn would otherwise
- * extend a stale collapsed branch. We re-seat onto the boomerang snapshot's `currentTopicBaseId` (or
- * the latest `branch_summary` id as a fallback), so the live conversation continues on the current
- * branch (ADR-014, R9).
+ * Open today's trunk or create a fresh one. A same-day reopen puts the leaf back where the live branch
+ * left off (`seatLeafOnLiveBranch`).
  */
 export const openOrCreateTrunk = async (
   deps: TrunkDeps,
@@ -238,11 +234,7 @@ export const openOrCreateTrunk = async (
   if (active != null && active.day === today && existsSync(active.sessionFile)) {
     const session = await deps.agent.open({ sessionFile: active.sessionFile });
 
-    const baseId = currentBaseId(session);
-
-    if (baseId != null) {
-      reseatLeaf(session, baseId);
-    }
+    seatLeafOnLiveBranch(session);
 
     return { session, day: today, sessionFile: active.sessionFile, isNew: false };
   }
@@ -263,17 +255,39 @@ export const openOrCreateTrunk = async (
   return { session, day: today, sessionFile, isNew: true };
 };
 
-/** The base the live branch should extend after a reload: boomerang snapshot first, else latest summary. */
+/**
+ * The base the live branch extends after a reload: the boomerang snapshot's topic base, else the
+ * latest summary that is not reversed. A tangent summary anchors the main line `/back` resumed, while
+ * a reversed one names a branch `/rollback` left behind, which the trunk no longer continues. This
+ * differs on purpose from the coordinator's base (`trunkBranchState`), which counts topic summaries
+ * only: that one is a boundary for summarization, this one anchors the live branch. The summaries are
+ * read raw, not through `validatedSummaries`: an anchor only has to be an entry the leaf can move to.
+ */
 const currentBaseId = (session: AgentSession): string | null => {
-  const boomerang = readBoomerangState(session);
+  const recorded = readBoomerangState(session)?.currentTopicBaseId;
 
-  if (boomerang?.currentTopicBaseId != null) {
-    return boomerang.currentTopicBaseId;
-  }
+  if (recorded != null) return recorded;
 
-  const summaries = branchSummaryEntries(session);
+  const reversed = readReversedSet(session);
 
-  return summaries.at(-1)?.id ?? null;
+  return branchSummaryEntries(session).findLast((entry) => !reversed.has(entry.id))?.id ?? null;
+};
+
+/**
+ * Put a reopened trunk's leaf where its live branch left off.
+ *
+ * pi seats a reopened session on its LAST file entry, and every entry appended to the trunk lands on
+ * the live branch's tip, so that entry is where the trunk left off: a restart mid-topic resumes with
+ * the whole branch in context, up to the exchange that preceded it. The leaf moves only when the last
+ * entry sits on a branch the live branch does not continue — a collapsed one — and then onto the
+ * current base, so the next turn does not extend that branch (ADR-014).
+ */
+const seatLeafOnLiveBranch = (session: AgentSession): void => {
+  const baseId = currentBaseId(session);
+
+  if (baseId == null || isOnLeafPath(session, baseId)) return;
+
+  reseatLeaf(session, baseId);
 };
 
 interface BranchSummaryLike {

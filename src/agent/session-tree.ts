@@ -63,8 +63,8 @@ export interface BranchSummaryDetails {
  * diff then declares exactly what the new path lacks.
  *
  * The trunk's summary chain descends from the session's system message (`rootDeclarationId`), so the
- * path already carries the prompt sections and tools after a collapse or a reopen onto it, and there
- * is nothing to declare. The re-sync still earns its place where that is not so: on a trunk whose
+ * path already carries the prompt sections and tools after a collapse or a reopen, and there is
+ * nothing to declare. The re-sync still earns its place where that is not so: on a trunk whose
  * chain was written before it was rooted, which gets a full declaration again, and for a tool switched
  * on inside the abandoned topic, which comes back as a small delta on the next one.
  *
@@ -84,7 +84,7 @@ const syncTranscriptToLeaf = (session: AgentSession): void => {
  * root-most declaration on the live branch's path. pi replays a request's prompt sections and tool
  * declarations from the system messages on the leaf path, so a summary chain that starts there
  * carries them on every path the trunk can continue from — the chain itself, a rollback rewind, a
- * reopen's re-seat. It is the root-most one on purpose: a later system message (a tool switched on
+ * reopen. It is the root-most one on purpose: a later system message (a tool switched on
  * mid-topic) sits below the topic's own turns, so a summary hung under it would carry them onto the
  * trunk.
  *
@@ -161,6 +161,13 @@ export const getBranchEntries = (session: AgentSession, fromId?: string): Sessio
   session.sessionManager.getBranch(fromId);
 
 /**
+ * Whether `entryId` is the leaf or one of its ancestors. A reopened session's leaf is its last file
+ * entry, so this tells whether that entry was written on the branch `entryId` anchors.
+ */
+export const isOnLeafPath = (session: AgentSession, entryId: string): boolean =>
+  getBranchEntries(session).some((entry) => entry.id === entryId);
+
+/**
  * The live branch's own entries: those on the leaf path strictly after `baseId` (or the whole path
  * when there is no base yet). The base is the latest collapse summary the live branch extends, so
  * this is "what's been said since the last topic shift" — used for the empty-branch guard and for
@@ -232,9 +239,9 @@ export const sessionCreatedAt = (session: AgentSession): string | null =>
 
 /**
  * Re-seat the leaf onto an earlier entry so the next turn extends it, and bring the agent's in-memory
- * transcript along (`syncTranscriptToLeaf`). On `SessionManager.open` pi sets the leaf to the LAST
- * file entry, not the active branch tip — the trunk lifecycle uses this to re-seat onto the current
- * base after a reload (see ADR-014, R9).
+ * transcript along (`syncTranscriptToLeaf`). `/rollback` rewinds with it, and so does a same-day
+ * reopen whose last file entry sits on a branch the live branch does not continue (see
+ * `openOrCreateTrunk`).
  */
 export const reseatLeaf = (session: AgentSession, entryId: string): void => {
   session.sessionManager.branch(entryId);

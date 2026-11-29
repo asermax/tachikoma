@@ -12,6 +12,7 @@ import {
   getBranchEntries,
   getEntry,
   getLeafId,
+  isOnLeafPath,
   reseatLeaf,
   sessionCreatedAt,
 } from "../../src/agent/session-tree.ts";
@@ -121,6 +122,19 @@ describe("session-tree helpers", () => {
     expect(enumerateEntries(session)).toHaveLength(2);
     expect(getEntry(session, "e1")).toEqual({ id: "e1" });
     expect(getLeafId(session)).toBe("leaf-9");
+  });
+
+  it("isOnLeafPath reports whether an entry is the leaf or one of its ancestors", () => {
+    const session = makeSession({
+      getBranch: vi.fn(() => [declaration("sys-1"), { id: "summary-1" }, { id: "leaf-9" }]),
+    });
+
+    expect(isOnLeafPath(session, "summary-1")).toBe(true);
+    expect(isOnLeafPath(session, "leaf-9")).toBe(true);
+    // The collapsed topic's tip hangs beside the summary: the leaf does not continue it.
+    expect(isOnLeafPath(session, "turn-1")).toBe(false);
+    // Read from the leaf, the entry pi seats a reopened session on.
+    expect(session.sessionManager.getBranch).toHaveBeenCalledWith(undefined);
   });
 
   it("reads the session creation instant from the header", () => {

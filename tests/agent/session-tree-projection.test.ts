@@ -20,6 +20,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderBranchTranscript } from "../../src/agent/branch-collapse.ts";
 import type { AgentManager } from "../../src/agent/manager.ts";
 import { appendInContextEntry, getLeafId, reseatLeaf } from "../../src/agent/session-tree.ts";
 import type { SideRunner } from "../../src/agent/side-run.ts";
@@ -28,6 +29,7 @@ import { type AppDatabase, createDatabase, runMigrations } from "../../src/db/in
 import { KeyValueState } from "../../src/db/state.ts";
 import { collapseCurrentTopic } from "../../src/extensions/boundary/collapse.ts";
 import {
+  markReversed,
   openOrCreateTrunk,
   readBoomerangState,
   TrunkState,
@@ -86,6 +88,8 @@ interface RequestContext {
   /** Their names, for the cases that look for one tool. */
   toolNames: string[];
   sections: string[];
+  /** The user turns, as text, in request order. */
+  userTexts: string[];
 }
 
 interface Trunk {
@@ -137,6 +141,21 @@ const reply = (answeringModel: Model<Api>): AssistantMessage => ({
   timestamp: Date.now(),
 });
 
+const textOf = (content: unknown): string =>
+  Array.isArray(content)
+    ? content
+        .filter(
+          (block): block is { type: "text"; text: string } =>
+            block != null &&
+            typeof block === "object" &&
+            (block as { type?: unknown }).type === "text" &&
+            typeof (block as { text?: unknown }).text === "string",
+        )
+        .map((block) => block.text)
+        .join("\n")
+        .trim()
+    : "";
+
 /** Stand in for the provider: record the request's declarations, answer with one text block. */
 const recordingStream =
   (requests: RequestContext[]): AgentSession["agent"]["streamFunction"] =>
@@ -147,6 +166,9 @@ const recordingStream =
       tools: toolNames.length,
       toolNames,
       sections: Object.keys(system?.sections ?? {}).sort(),
+      userTexts: (context.messages as { role?: string; content?: unknown }[])
+        .filter((message) => message.role === "user")
+        .map((message) => textOf(message.content)),
     });
 
     const message = reply(streamModel);
@@ -222,7 +244,7 @@ const rawCollapse = (session: AgentSession, base: string | null): string =>
 const fileEntries = async (file: string): Promise<FileEntry[]> =>
   parseSessionEntries(await readFile(file, "utf8"));
 
-/** Open today's trunk the way the coordinator does: fresh, or reopened and re-seated onto its base. */
+/** Open today's trunk the way the coordinator does: fresh, or reopened where its live branch left off. */
 const openTrunk = async (shape: Shape): Promise<Trunk> => {
   const requests: RequestContext[] = [];
 
@@ -413,6 +435,134 @@ describe("session-tree seam against pi's request projection", () => {
     },
     20_000,
   );
+
+  it.each(SHAPES)(
+    "resumes the live branch where it left off after a same-day reopen (%s)",
+    async (shape) => {
+      const first = await openTrunk(shape);
+      await first.ask("topic 1");
+      await first.shift("topic-1");
+      await first.ask("I'll check the process tree once I'm back online.");
+      const before = await first.ask("did that work");
+      const file = first.file();
+      const tip = getLeafId(first.session);
+      first.dispose();
+
+      const reopened = await openTrunk(shape);
+      // Before anything is asked, the leaf is the entry the trunk stopped on.
+      expect(getLeafId(reopened.session)).toBe(tip);
+      const after = await reopened.ask("Back online after a restart.");
+
+      // The whole live branch is still in context, the exchange before the restart included.
+      expect(after.userTexts).toEqual([...before.userTexts, "Back online after a restart."]);
+      expect(after.tools).toBe(TOOLS.length);
+      expect(await declarationsIn(file)).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it("adds no further split to a file an earlier reopen already split", async () => {
+    const first = await openTrunk("plain");
+    await first.ask("topic 1");
+    const base = await first.shift("topic-1");
+    await first.ask("said before the first restart");
+    // A reopen that always re-seats seats the leaf on the base itself, so the next turn starts a
+    // second chain beside the first.
+    reseatLeaf(first.session, base);
+    const before = await first.ask("said before the second restart");
+    const file = first.file();
+    first.dispose();
+
+    const reopened = await openTrunk("plain");
+    const after = await reopened.ask("Back online after a restart.");
+
+    // The turns the previous process could see are still in context, and the new turn extends them.
+    expect(after.userTexts).toEqual([...before.userTexts, "Back online after a restart."]);
+    const leaf = getLeafId(reopened.session);
+    if (leaf == null) throw new Error("the trunk has no leaf");
+    const kinds = await pathKinds(file, leaf);
+    expect(kinds.filter((kind) => kind === "user" || kind === "assistant")).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    expect(after.tools).toBe(TOOLS.length);
+  });
+
+  it("hands the trunk close the whole live branch after a restart", async () => {
+    const first = await openTrunk("plain");
+    await first.ask("topic 1");
+    await first.shift("topic-1");
+    await first.ask("said before the restart");
+    first.dispose();
+
+    const reopened = await openTrunk("plain");
+    await reopened.ask("said after the restart");
+
+    // What the close's collapse hands the summarizer: the leaf path since the current base.
+    const base = readBoomerangState(reopened.session)?.currentTopicBaseId ?? null;
+    expect(renderBranchTranscript(reopened.session, base)).toBe(
+      "User: said before the restart\n\nAssistant: Done.\n\nUser: said after the restart\n\nAssistant: Done.",
+    );
+  });
+
+  it("does not continue a topic that /rollback reversed", async () => {
+    const first = await openTrunk("plain");
+    await first.ask("topic 1");
+    const preDecisionLeaf = getLeafId(first.session);
+    if (preDecisionLeaf == null) throw new Error("the trunk has no leaf");
+    const summary = await first.shift("topic-1");
+    await first.ask("the triggering turn");
+    // What /rollback leaves when it reverses the day's first shift: the leaf back on the tip before
+    // the shift, the summary reversed, and no topic base below the restored branch.
+    reseatLeaf(first.session, preDecisionLeaf);
+    markReversed(first.session, summary);
+    writeBoomerangState(first.session, {
+      currentTopicBaseId: null,
+      lastDecision: "shift",
+      relatedBranchId: null,
+      checkpointId: preDecisionLeaf,
+      lastAutoDecision: null,
+    });
+    const before = await first.ask("the triggering turn");
+    first.dispose();
+
+    const reopened = await openTrunk("plain");
+    const after = await reopened.ask("Back online after a restart.");
+
+    expect(after.userTexts).toEqual([...before.userTexts, "Back online after a restart."]);
+  });
+
+  it("returns the leaf to the base when the file's last entry sits on a collapsed branch", async () => {
+    const trunk = await openTrunk("plain");
+    await trunk.ask("topic 1");
+    const abandonedTip = getLeafId(trunk.session);
+    if (abandonedTip == null) throw new Error("the trunk has no leaf");
+    await trunk.shift("topic-1");
+    await trunk.ask("topic 2");
+    // A write lands on the collapsed topic's tip and is the last entry in the file.
+    trunk.session.sessionManager.branch(abandonedTip);
+    trunk.session.sessionManager.appendCustomEntry("probe-stray", {});
+    trunk.dispose();
+
+    const reopened = await openTrunk("plain");
+    const request = await reopened.ask("topic 2, continued");
+
+    // The next turn extends the live topic from its base, and nothing extends the collapsed branch.
+    const entries = (await fileEntries(reopened.file())).filter(
+      (entry) => entry.type !== "session",
+    );
+    const stray = entries.find(
+      (entry) => entry.type === "custom" && entry.customType === "probe-stray",
+    );
+    expect(entries.filter((entry) => entry.parentId === stray?.id)).toHaveLength(0);
+    expect(request.userTexts).toEqual([
+      expect.stringContaining("summary of a branch"),
+      "topic 2, continued",
+    ]);
+    expect(request.tools).toBe(TOOLS.length);
+  });
 
   it("writes no second declaration when a rollback-style rewind lands on a path that has one", async () => {
     const first = await openTrunk("plain");
