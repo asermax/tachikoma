@@ -147,6 +147,11 @@ export const runApp = async (options: RunOptions = {}): Promise<void> => {
     } finally {
       await channel.stop();
       scheduler.stopAll();
+      // Wait for any in-flight OAuth credential refresh writes to finish before exit/re-exec
+      // (mirrors pi's AgentSessionRuntime.dispose so rotated refresh tokens are never lost).
+      await agent.modelRuntime.settleCredentialWrites().catch((err) => {
+        log.warn({ err }, "failed to settle credential writes on shutdown");
+      });
       // Teardown in reverse construction order. Releasing here (not only in the outer
       // finally) also covers the never-returning re-exec below: it replaces this process,
       // so the outer finally never runs, and the successor starts with no lock file at

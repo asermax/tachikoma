@@ -4,6 +4,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 import { streamPrompt } from "./agent/adapter.ts";
 import { collapseLiveTopicBranch } from "./agent/branch-collapse.ts";
+import { disposeSession } from "./agent/dispose.ts";
 import type { AgentManager } from "./agent/manager.ts";
 import { branchEntriesSinceBase, sessionCreatedAt } from "./agent/session-tree.ts";
 import { SideRunner } from "./agent/side-run.ts";
@@ -538,9 +539,20 @@ export class Coordinator {
         );
       }
 
-      // The trunk deliberately survives shutdown — closing it here races a restarting process
-      // (which reopens a fresh trunk) and redundantly re-pipelines a same-day restart; it is
-      // closed by the nightly closeTrunkIfDue cron or recovered idempotently at next startup (ADR-014).
+      // The persisted trunk pointer deliberately survives shutdown — closing/pipelining it here
+      // races a restarting process and redundantly re-pipelines a same-day restart; it is closed by
+      // the nightly closeTrunkIfDue cron or recovered idempotently at next startup (ADR-014). We do
+      // tear down the in-memory AgentSession (emitting session_shutdown before dispose) so per-session
+      // resources such as stdio MCP server child processes do not leak across exit or in-place execve
+      // restarts (`restart_self` / `upgrade_self`).
+      if (this.active != null) {
+        try {
+          await disposeSession(this.active.session);
+        } catch (error) {
+          this.log.warn({ err: error }, "failed to dispose active trunk session on shutdown");
+        }
+      }
+
       if (announceShutdown) {
         await this.emitShutdownStatus(restarting ? "Restarting now…" : "Done");
       }
@@ -746,7 +758,7 @@ export class Coordinator {
       // that already collapsed the branch skips it (see `collapseLiveBranchForClose`).
       const collapseOk = await this.collapseLiveBranchForClose(trunk);
 
-      trunk.session.dispose();
+      await disposeSession(trunk.session);
 
       this.log.info({ sessionFile: trunk.sessionFile, day: trunk.day }, "trunk closed");
       this.events.emit("session:closed", { sessionFile: trunk.sessionFile, day: trunk.day });

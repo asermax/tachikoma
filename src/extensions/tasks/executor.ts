@@ -1,6 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+import { disposeSession } from "../../agent/dispose.ts";
 import { FILE_READ_TOOLS } from "../../agent/file-tools.ts";
 import { buildBackgroundSystemPrompt } from "../../agent/prompts.ts";
 import { lastAssistantText, type SideRunner } from "../../agent/side-run.ts";
@@ -444,7 +445,7 @@ export const executeBackgroundInstance = async (
             resumeContext: null,
           });
           // Dispose before post-processing so memory extraction reads a flushed transcript.
-          session.dispose();
+          await disposeSession(session);
           session = null;
           await runPostProcessors({ trunk: null, transcriptPath, log });
           // No programmatic success notice: the agent surfaces results via notify_user at
@@ -488,7 +489,14 @@ export const executeBackgroundInstance = async (
   } finally {
     // Guarantees the live session handle never leaks — the complete path nulls it after disposing.
     signal?.removeEventListener("abort", onAbort);
-    session?.dispose();
+    if (session != null) {
+      await disposeSession(session).catch((disposeError) => {
+        log.warn(
+          { instanceId: instance.id, err: disposeError },
+          "failed to dispose background task session",
+        );
+      });
+    }
   }
 };
 

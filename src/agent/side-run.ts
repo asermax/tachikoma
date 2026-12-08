@@ -5,6 +5,7 @@ import type { Static, TSchema } from "typebox";
 
 import { parseWithSchema } from "../config/parse.ts";
 import type { Logger } from "../log.ts";
+import { disposeSession } from "./dispose.ts";
 import type { AgentManager } from "./manager.ts";
 import type { ModelTier } from "./models.ts";
 
@@ -320,7 +321,9 @@ export class SideRunner {
 
       throw error;
     } finally {
-      session.dispose();
+      await disposeSession(session).catch((disposeError) => {
+        this.log.warn({ err: disposeError, tier }, "failed to dispose headless run session");
+      });
     }
   }
 

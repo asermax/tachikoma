@@ -738,10 +738,40 @@ describe("Coordinator.run shutdown sequence", () => {
 
     expect(shutdownStatus).toHaveBeenCalledWith("Wrapping up the conversation…");
     expect(shutdownStatus).toHaveBeenCalledWith("Done");
-    // The trunk survives shutdown — no pipeline, no dispose; the next process reopens it.
+    // The persisted trunk pointer survives shutdown with no close pipeline, while the in-memory
+    // session is torn down via disposeSession so per-session MCP subprocesses do not orphan.
     expect(ppCalls).toEqual([]);
     expect(coordinator.activeTrunkSession()).toBe(session);
-    expect(session.dispose).not.toHaveBeenCalled();
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("emits session_shutdown before dispose on coordinator shutdown while keeping the trunk pointer open", async () => {
+    const events: string[] = [];
+    const session = createSession({
+      dispose: vi.fn(() => {
+        events.push("dispose");
+      }),
+    });
+    (session as unknown as Record<string, unknown>).extensionRunner = {
+      hasHandlers: (type: string) => type === "session_shutdown",
+      emit: vi.fn(async (event: { type: string; reason?: string }) => {
+        events.push(`${event.type}:${event.reason}`);
+      }),
+    };
+
+    const { coordinator, trunkState } = makeCoordinator(db, createAgent(session));
+    coordinator.attachChannel(createChannel());
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+    coordinator.submit(textMsg("hi"));
+    await vi.waitFor(() => expect(coordinator.activeTrunkSession()).not.toBeNull());
+
+    controller.abort();
+    await loop;
+
+    expect(events).toEqual(["session_shutdown:quit", "dispose"]);
+    expect(trunkState.getActive()).not.toBeNull();
   });
 
   it("skips the wrap-up announcement when there is no active trunk", async () => {
