@@ -7,6 +7,11 @@ import {
   type McpServerConfig,
   type McpServerEntry,
 } from "@earendil-works/pi-coding-agent";
+import {
+  isMcpServerOverride,
+  mcpNamespace,
+  validateMcpServerConfig as validateMcpServerFields,
+} from "@earendil-works/pi-mcp";
 
 import type { Logger } from "../log.ts";
 
@@ -14,40 +19,36 @@ import type { Logger } from "../log.ts";
  * Workspace-isolated MCP configuration loader.
  *
  * pi's `createMcpExtension()` defaults to reading `mcp.json` from `getAgentDir()` (`~/.pi/agent`),
- * ignoring the session's `agentDir` (`{workspace}/.tachikoma/pi`). pi's internal `loadMcpConfig` is
- * not exported from `@earendil-works/pi-coding-agent` and `package.json` `exports` blocks deep
- * imports, so this module mirrors pi 1.8.0's `mcp.json` parsing, validation, and project-override
- * rules against Tachikoma's `agentDir` and `{cwd}/.pi/mcp.json`.
+ * ignoring the session's `agentDir` (`{workspace}/.tachikoma/pi`). pi's `loadMcpConfig` and its
+ * pi-specific validation layer are not exported from `@earendil-works/pi-coding-agent`
+ * (`package.json` `exports` blocks deep imports), so this module mirrors those two files of
+ * pi 1.8.0 against Tachikoma's `agentDir` and `{cwd}/.pi/mcp.json`. The shared server-entry
+ * validation underneath is pi's own, imported from `@earendil-works/pi-mcp`.
  *
- * Re-verify validation parity against pi's `dist/extensions/mcp/config.js` and
- * `dist/core/mcp-servers.js` on every pi SDK upgrade (see `docs/reference/pi-sdk-notes.md`).
+ * Re-verify parity against pi's `dist/extensions/mcp/config.js` and `dist/core/mcp-servers.js`
+ * on every pi SDK upgrade (see `docs/reference/pi-sdk-notes.md`).
  */
 
-const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
-const STATELESS_PROTOCOL_VERSION = "2026-07-28";
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+/** The exposures a server or tool may have, and the older names pi replaces when validating. */
 const MCP_EXPOSURES = new Set<string>(["codemode", "deferred", "direct", "hidden"]);
 const MCP_EXPOSURE_ALIASES: Record<string, McpExposure> = {
   "codemode-deferred": "codemode",
 };
-const OVERRIDE_KEYS = new Set(["enabled", "exposure", "toolExposure"]);
+const EXPOSURE_LIST = [...MCP_EXPOSURES].map((value) => `"${value}"`).join(", ");
+/** The fields a project entry without `command`, `url`, or `type` may override. */
+const OVERRIDE_KEYS = ["enabled", "exposure", "toolExposure"];
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const isStringRecord = (value: unknown): value is Record<string, string> =>
-  isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
-
 const stripBom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
-const mcpNamespace = (server: string): string => `mcp__${server.replace(/-/g, "_")}`;
-
-const isMcpServerOverride = (entry: Record<string, unknown>): boolean =>
-  entry.command === undefined && entry.url === undefined && entry.type === undefined;
-
+/** The exposure an alias stands for; other values are returned unchanged. */
 const resolveExposureAlias = (value: unknown): unknown =>
   typeof value === "string" ? (MCP_EXPOSURE_ALIASES[value] ?? value) : value;
 
+/** A copy of the server entry with exposure aliases replaced by their current names. */
 const resolveExposureAliases = (entry: Record<string, unknown>): Record<string, unknown> => {
   const resolved: Record<string, unknown> = { ...entry };
   if (entry.exposure !== undefined) {
@@ -64,120 +65,35 @@ const resolveExposureAliases = (entry: Record<string, unknown>): Record<string, 
   return resolved;
 };
 
-const isLoopbackRedirectUri = (value: string): boolean => {
-  if (!URL.canParse(value)) return false;
-  const url = new URL(value);
-  return (
-    url.protocol === "http:" &&
-    LOOPBACK_HOSTS.has(url.hostname) &&
-    url.search === "" &&
-    url.hash === ""
-  );
-};
-
+/**
+ * Whether pi's Client ID Metadata Documents list a redirect URI for the loopback `callbackUrl`:
+ * they list `/callback` on localhost and 127.0.0.1, on any port. Without `callbackUrl`, pi uses
+ * such a URI.
+ */
 const isClientMetadataDocumentCallback = (callbackUrl: string | undefined): boolean => {
   if (callbackUrl === undefined) return true;
   const url = new URL(callbackUrl);
   return url.hostname !== "[::1]" && url.pathname === "/callback";
 };
 
-const validateBaseFields = (entry: Record<string, unknown>): string | undefined => {
-  const { enabled, timeout, description, protocol } = entry;
-  if (enabled !== undefined && typeof enabled !== "boolean") {
-    return "enabled must be a boolean";
-  }
-  if (protocol !== undefined && protocol !== "auto" && protocol !== STATELESS_PROTOCOL_VERSION) {
-    return `protocol must be "auto" or "${STATELESS_PROTOCOL_VERSION}"`;
-  }
-  if (description !== undefined && typeof description !== "string") {
-    return "description must be a string";
-  }
-  if (timeout !== undefined && (typeof timeout !== "number" || !(timeout > 0))) {
-    return "timeout must be a positive number of seconds";
-  }
-  return undefined;
-};
-
-const validateOAuth = (value: unknown): string | undefined => {
-  if (value === undefined) return undefined;
-  if (!isRecord(value)) return "oauth must be an object";
-  if (value.clientId !== undefined && typeof value.clientId !== "string") {
-    return "oauth.clientId must be a string";
-  }
-  if (value.clientSecret !== undefined && typeof value.clientSecret !== "string") {
-    return "oauth.clientSecret must be a string";
-  }
-  const port = value.callbackPort;
-  if (
-    port !== undefined &&
-    (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)
-  ) {
-    return "oauth.callbackPort must be a port number";
-  }
-  if (value.callbackUrl !== undefined) {
-    if (typeof value.callbackUrl !== "string" || !isLoopbackRedirectUri(value.callbackUrl)) {
-      return "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment";
-    }
-    const urlPort = new URL(value.callbackUrl).port;
-    if (urlPort && port !== undefined && Number(urlPort) !== port) {
-      return "oauth.callbackUrl and oauth.callbackPort name different ports";
-    }
-  }
-  if (value.scope !== undefined && typeof value.scope !== "string") {
-    return "oauth.scope must be a string";
-  }
-  if (
-    value.clientName !== undefined &&
-    (typeof value.clientName !== "string" || !value.clientName.trim())
-  ) {
-    return "oauth.clientName must be a non-empty string";
-  }
-  const registration = value.clientRegistration;
-  if (registration !== undefined && registration !== "auto" && registration !== "dcr") {
-    if (registration !== "cimd") {
-      return 'oauth.clientRegistration must be "auto", "dcr", or "cimd"';
-    }
-    if (value.clientId !== undefined || value.clientName !== undefined) {
-      return 'oauth.clientRegistration "cimd" cannot be combined with oauth.clientId or oauth.clientName';
-    }
-    const callbackUrl = typeof value.callbackUrl === "string" ? value.callbackUrl : undefined;
-    if (!isClientMetadataDocumentCallback(callbackUrl)) {
-      return 'oauth.clientRegistration "cimd" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback';
-    }
-  }
-  const metadataUrl = value.authServerMetadataUrl;
-  if (metadataUrl !== undefined) {
-    const url =
-      typeof metadataUrl === "string" && URL.canParse(metadataUrl)
-        ? new URL(metadataUrl)
-        : undefined;
-    if (
-      url == null ||
-      !(url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)))
-    ) {
-      return "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]";
-    }
-  }
-  return undefined;
-};
-
+/** Checks `exposure` and `toolExposure` after aliases were resolved. Returns an error message. */
 const validateExposures = (entry: Record<string, unknown>): string | undefined => {
   const { exposure, toolExposure } = entry;
-  const exposures = [...MCP_EXPOSURES].map((value) => `"${value}"`).join(", ");
   if (exposure !== undefined && (typeof exposure !== "string" || !MCP_EXPOSURES.has(exposure))) {
-    return `exposure must be one of ${exposures}`;
+    return `exposure must be one of ${EXPOSURE_LIST}`;
   }
   if (toolExposure !== undefined) {
     if (!isRecord(toolExposure)) return "toolExposure must map tool names to exposures";
     for (const [tool, value] of Object.entries(toolExposure)) {
       if (typeof value !== "string" || !MCP_EXPOSURES.has(value)) {
-        return `toolExposure "${tool}" must be one of ${exposures}`;
+        return `toolExposure "${tool}" must be one of ${EXPOSURE_LIST}`;
       }
     }
   }
   return undefined;
 };
 
+/** Checks `auth` of an HTTP server, which sends a provider's credential to `url`. */
 const validateAuth = (auth: unknown, url: string): string | undefined => {
   if (auth === undefined) return undefined;
   if (!isRecord(auth) || typeof auth.provider !== "string" || auth.provider.length === 0) {
@@ -190,62 +106,23 @@ const validateAuth = (auth: unknown, url: string): string | undefined => {
   return undefined;
 };
 
-const validateHttpFields = (entry: Record<string, unknown>, url: string): string | undefined => {
-  if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) {
-    return "url must be an http or https URL";
-  }
-  if (entry.headers !== undefined && !isStringRecord(entry.headers)) {
-    return "headers must map names to strings";
-  }
-  return validateOAuth(entry.oauth) ?? validateAuth(entry.auth, url);
-};
-
-const validateStdioFields = (entry: Record<string, unknown>): string | undefined => {
-  const { args, env, cwd } = entry;
-  if (
-    args !== undefined &&
-    !(Array.isArray(args) && args.every((arg) => typeof arg === "string"))
-  ) {
-    return "args must be an array of strings";
-  }
-  if (env !== undefined && !isStringRecord(env)) {
-    return "env must map names to strings";
-  }
-  if (cwd !== undefined && typeof cwd !== "string") {
-    return "cwd must be a string";
-  }
-  return undefined;
-};
-
+/**
+ * Validate one server entry, mirroring pi's `validateMcpServerConfig`
+ * (`dist/core/mcp-servers.js`): pi-mcp's shared field validation, then pi's own exposure and
+ * `auth` rules. Returns the validated config, or the error message.
+ */
 const validateServerConfig = (name: string, raw: unknown): McpServerConfig | string => {
-  if (!SERVER_NAME.test(name)) {
-    return `invalid server name "${name}" (use letters, digits, "_" and "-")`;
-  }
-  if (!isRecord(raw)) {
-    return `server "${name}" must be an object`;
-  }
-  const entry = resolveExposureAliases(raw);
-  const baseError = validateBaseFields(entry) ?? validateExposures(entry);
-  if (baseError != null) return `server "${name}": ${baseError}`;
-
-  const { type, url, command } = entry;
-  if (type === "sse") {
-    return `server "${name}": legacy SSE transport is not supported; use the streamable HTTP URL`;
-  }
-  if (
-    typeof url === "string" &&
-    (type === undefined || type === "http" || type === "streamable-http")
-  ) {
-    const httpError = validateHttpFields(entry, url);
-    if (httpError != null) return `server "${name}": ${httpError}`;
-    return entry as unknown as McpServerConfig;
-  }
-  if (typeof command === "string" && (type === undefined || type === "stdio")) {
-    const stdioError = validateStdioFields(entry);
-    if (stdioError != null) return `server "${name}": ${stdioError}`;
-    return entry as unknown as McpServerConfig;
-  }
-  return `server "${name}" needs either "command" (stdio) or "url" (streamable HTTP)`;
+  const result = validateMcpServerFields(name, isRecord(raw) ? resolveExposureAliases(raw) : raw, {
+    checkMetadataDocumentCallback: (callbackUrl) =>
+      isClientMetadataDocumentCallback(callbackUrl)
+        ? undefined
+        : 'oauth.clientRegistration "cimd" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback',
+  });
+  if (result.kind === "invalid") return result.error;
+  const error =
+    validateExposures(result.config) ??
+    (result.kind === "http" ? validateAuth(result.config.auth, result.config.url) : undefined);
+  return error != null ? `server "${name}": ${error}` : result.config;
 };
 
 interface LoadState {
@@ -279,14 +156,14 @@ const readConfigFile = (path: string, scope: "global" | "project", state: LoadSt
   for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
     if (scope === "project" && isRecord(value) && isMcpServerOverride(value)) {
       const base = state.servers.get(name);
-      const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.has(key));
+      const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.includes(key));
       if (base == null) {
         state.errors.push(
           `${path}: server "${name}" needs "command" or "url", or a global server to override`,
         );
       } else if (extra.length > 0) {
         state.errors.push(
-          `${path}: server "${name}": an override can only set ${[...OVERRIDE_KEYS].join(", ")}`,
+          `${path}: server "${name}": an override can only set ${OVERRIDE_KEYS.join(", ")}`,
         );
       } else {
         const config = validateServerConfig(name, { ...base.config, ...value });
@@ -305,6 +182,7 @@ const readConfigFile = (path: string, scope: "global" | "project", state: LoadSt
       continue;
     }
 
+    // Names that differ only in `-` and `_` would share a namespace.
     const clash = [...state.servers.keys()].find(
       (other) => other !== name && mcpNamespace(other) === mcpNamespace(name),
     );
@@ -329,8 +207,8 @@ export interface LoadWorkspaceMcpConfigOptions {
   cwd: string;
   /** Whether project-level `{cwd}/.pi/mcp.json` may be loaded (from `ctx.isProjectTrusted()`). */
   projectTrusted: boolean;
-  /** Logger for surfacing parse/validation errors in headless runs. */
-  log?: Logger;
+  /** Receives one warning per unreadable file or skipped entry. */
+  log: Logger;
 }
 
 /**
@@ -351,10 +229,8 @@ export const loadWorkspaceMcpConfig = ({
     readConfigFile(projectConfig, "project", state);
   }
 
-  if (state.errors.length > 0 && log != null) {
-    for (const warning of state.errors) {
-      log.warn({ warning }, "invalid mcp.json entry skipped");
-    }
+  for (const warning of state.errors) {
+    log.warn({ warning }, "invalid mcp.json entry skipped");
   }
 
   return {

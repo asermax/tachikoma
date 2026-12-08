@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { loadWorkspaceMcpConfig } from "../../src/agent/mcp-config.ts";
+import {
+  type LoadWorkspaceMcpConfigOptions,
+  loadWorkspaceMcpConfig,
+} from "../../src/agent/mcp-config.ts";
 import { fakeLogger } from "../git/helpers.ts";
 
 let rootDir: string;
@@ -25,15 +28,20 @@ afterEach(async () => {
 const writeJson = (path: string, data: unknown) =>
   writeFile(path, JSON.stringify(data, null, 2), "utf8");
 
+/** Load with the suite's defaults: a fresh logger, and a trusted project config. */
+const load = (overrides: Partial<LoadWorkspaceMcpConfigOptions> = {}) =>
+  loadWorkspaceMcpConfig({
+    agentDir,
+    cwd: workspaceDir,
+    projectTrusted: true,
+    log: fakeLogger(),
+    ...overrides,
+  });
+
 describe("loadWorkspaceMcpConfig (AC3)", () => {
   it("returns empty servers and zero errors when no mcp.json files exist", () => {
     const log = fakeLogger();
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-      log,
-    });
+    const result = load({ log });
 
     expect(result.servers).toEqual([]);
     expect(result.errors).toEqual([]);
@@ -45,12 +53,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
     await writeJson(join(agentDir, "mcp.json"), { mcpServers: {} });
     const log = fakeLogger();
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-      log,
-    });
+    const result = load({ log });
 
     expect(result.servers).toEqual([]);
     expect(result.errors).toEqual([]);
@@ -84,11 +87,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
     })}`;
     await writeFile(join(agentDir, "mcp.json"), content, "utf8");
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-    });
+    const result = load();
 
     expect(result.errors).toEqual([]);
     expect(result.autoEnableCodemode).toBe(false);
@@ -131,11 +130,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
       },
     });
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-    });
+    const result = load();
 
     expect(result.errors).toEqual([]);
     expect(result.autoEnableCodemode).toBe(false);
@@ -164,11 +159,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
       mcpServers: { project_only: { command: "node" } },
     });
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: false,
-    });
+    const result = load({ projectTrusted: false });
 
     expect(result.projectConfig).toBeUndefined();
     expect(result.servers.map((entry) => entry.name)).toEqual(["global_only"]);
@@ -182,11 +173,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
       mcpServers: { personal: { command: "node" } },
     });
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-    });
+    const result = load();
 
     expect(result.servers).toEqual([]);
   });
@@ -213,12 +200,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
     });
 
     const log = fakeLogger();
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-      log,
-    });
+    const result = load({ log });
 
     expect(result.servers.map((entry) => entry.name)).toEqual(["good", "my-server"]);
     expect(result.errors.length).toBeGreaterThanOrEqual(8);
@@ -235,12 +217,7 @@ describe("loadWorkspaceMcpConfig (AC3)", () => {
     await writeFile(join(agentDir, "mcp.json"), "{ not valid json", "utf8");
     const log = fakeLogger();
 
-    const result = loadWorkspaceMcpConfig({
-      agentDir,
-      cwd: workspaceDir,
-      projectTrusted: true,
-      log,
-    });
+    const result = load({ log });
 
     expect(result.servers).toEqual([]);
     expect(result.errors).toHaveLength(1);

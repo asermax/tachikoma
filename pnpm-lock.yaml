@@ -17,6 +17,9 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: 1.8.0
         version: 1.8.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.21.3)
+      '@earendil-works/pi-mcp':
+        specifier: 1.8.0
+        version: 1.8.0
       '@grammyjs/auto-retry':
         specifier: 2.0.2
         version: 2.0.2(grammy@1.48.0)
