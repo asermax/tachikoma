@@ -1,0 +1,724 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import type {
+  Api,
+  AssistantMessage,
+  Context,
+  Model,
+  ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import {
+  contentText,
+  createAssistantMessageEventStream,
+  getCurrentSystemMessage,
+  getCurrentTools,
+  getSystemMessageText,
+} from "@earendil-works/pi-ai";
+import {
+  type AgentSession,
+  createAgentSession,
+  DefaultResourceLoader,
+  type ExtensionFactory,
+  type McpServerEntry,
+  type McpTransportFactory,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+import { disposeSession } from "../../src/agent/dispose.ts";
+import {
+  resolveDefaultToolModifiers,
+  selectPiBuiltinExtensions,
+  shouldLoadPiBuiltins,
+} from "../../src/agent/pi-builtins.ts";
+import { provideContext } from "../../src/agent/system-prompt-section.ts";
+import { fakeLogger } from "../git/helpers.ts";
+
+/**
+ * Offline end-to-end integration suite driving real pi 1.8.0 `AgentSession`, `DefaultResourceLoader`,
+ * QuickJS `codemode`, `tool_search`, and `builtin:mcp` with an in-memory JSON-RPC MCP transport and
+ * scripted provider `streamFunction`. Zero network, zero subprocesses (DES-003).
+ */
+
+const MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
+
+interface MockMcpTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  call: (args: Record<string, unknown>) => string;
+}
+
+interface MockMcpServerSpec {
+  instructions?: string;
+  tools: MockMcpTool[];
+  failStart?: boolean;
+  logOnInit?: { level: string; logger: string; data: string };
+}
+
+interface TransportHandle {
+  server: string;
+  started: number;
+  closed: number;
+}
+
+type JsonRpcMsg = {
+  jsonrpc?: string;
+  id?: string | number;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+  error?: { code: number; message: string };
+};
+
+/**
+ * Create an in-memory `McpTransportFactory` answering MCP JSON-RPC (`initialize`, `tools/list`,
+ * `tools/call`) directly in-process so tests verify real pi MCP client/extension behavior without
+ * spawning child processes or opening sockets.
+ */
+const createInMemoryTransportFactory = (
+  specs: Record<string, MockMcpServerSpec>,
+): { factory: McpTransportFactory; handles: TransportHandle[] } => {
+  const handles: TransportHandle[] = [];
+
+  const factory: McpTransportFactory = (entry: McpServerEntry) => {
+    const spec = specs[entry.name];
+    const handle: TransportHandle = { server: entry.name, started: 0, closed: 0 };
+    handles.push(handle);
+
+    const messageListeners = new Set<(message: JsonRpcMsg) => void>();
+    const errorListeners = new Set<(error: Error) => void>();
+    const closeListeners = new Set<() => void>();
+
+    const emitMessage = (msg: JsonRpcMsg) => {
+      for (const listener of messageListeners) listener(msg);
+    };
+
+    return {
+      async start() {
+        handle.started += 1;
+        if (spec == null || spec.failStart) {
+          throw new Error(`mock server "${entry.name}" unavailable`);
+        }
+      },
+      async send(rawMessage) {
+        const message = rawMessage as JsonRpcMsg;
+        if (spec == null) return;
+
+        if (message.method === "initialize") {
+          queueMicrotask(() => {
+            emitMessage({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                protocolVersion: "2025-11-25",
+                capabilities: { tools: {}, logging: {} },
+                serverInfo: { name: entry.name, version: "1.0.0" },
+                ...(spec.instructions != null ? { instructions: spec.instructions } : {}),
+              },
+            });
+            if (spec.logOnInit != null) {
+              emitMessage({
+                jsonrpc: "2.0",
+                method: "notifications/message",
+                params: spec.logOnInit,
+              });
+            }
+          });
+          return;
+        }
+
+        if (message.method === "notifications/initialized") return;
+
+        if (message.method === "tools/list") {
+          queueMicrotask(() => {
+            emitMessage({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: {
+                tools: spec.tools.map((tool) => ({
+                  name: tool.name,
+                  description: tool.description,
+                  inputSchema: tool.inputSchema,
+                })),
+              },
+            });
+          });
+          return;
+        }
+
+        if (message.method === "tools/call") {
+          const toolName = String(message.params?.name ?? "");
+          const args = (message.params?.arguments ?? {}) as Record<string, unknown>;
+          const tool = spec.tools.find((candidate) => candidate.name === toolName);
+          queueMicrotask(() => {
+            if (tool == null) {
+              emitMessage({
+                jsonrpc: "2.0",
+                id: message.id,
+                error: { code: -32601, message: `Unknown tool: ${toolName}` },
+              });
+              return;
+            }
+            emitMessage({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: { content: [{ type: "text", text: tool.call(args) }] },
+            });
+          });
+        }
+      },
+      async close() {
+        handle.closed += 1;
+        for (const listener of closeListeners) listener();
+      },
+      onMessage(listener) {
+        messageListeners.add(listener as (message: JsonRpcMsg) => void);
+        return () => messageListeners.delete(listener as (message: JsonRpcMsg) => void);
+      },
+      onError(listener) {
+        errorListeners.add(listener);
+        return () => errorListeners.delete(listener);
+      },
+      onClose(listener) {
+        closeListeners.add(listener);
+        return () => closeListeners.delete(listener);
+      },
+    };
+  };
+
+  return { factory, handles };
+};
+
+interface RecordedRequest {
+  systemText: string;
+  toolNames: string[];
+  toolResults: Array<{ toolName: string; text: string; isError: boolean }>;
+}
+
+type ScriptedTurn = (request: RecordedRequest, model: Model<Api>) => AssistantMessage["content"];
+
+const scriptedStream = (
+  requests: RecordedRequest[],
+  turns: ScriptedTurn[],
+): AgentSession["agent"]["streamFunction"] => {
+  let turnIndex = 0;
+
+  return (streamModel: Model<Api>, context: Context) => {
+    const system = getCurrentSystemMessage(context.messages);
+    const systemText = system != null ? getSystemMessageText(system) : "";
+    const toolNames = getCurrentTools(context.messages).map((tool) => tool.name);
+    const toolResults = context.messages
+      .filter((message): message is ToolResultMessage => message.role === "toolResult")
+      .map((message) => ({
+        toolName: message.toolName,
+        text: contentText(message.content),
+        isError: message.isError,
+      }));
+
+    const recorded: RecordedRequest = { systemText, toolNames, toolResults };
+    requests.push(recorded);
+
+    const buildContent = turns[turnIndex++];
+    const content: AssistantMessage["content"] =
+      buildContent != null
+        ? buildContent(recorded, streamModel)
+        : [{ type: "text", text: "Done." }];
+    const hasToolCalls = content.some((block) => block.type === "toolCall");
+
+    const message: AssistantMessage = {
+      role: "assistant",
+      content,
+      api: streamModel.api,
+      provider: streamModel.provider,
+      model: streamModel.id,
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: hasToolCalls ? "toolUse" : "stop",
+      timestamp: Date.now(),
+    };
+
+    const stream = createAssistantMessageEventStream();
+    stream.push({ type: "start", partial: message });
+    stream.push({ type: "done", reason: hasToolCalls ? "toolUse" : "stop", message });
+    return stream;
+  };
+};
+
+let authDir: string;
+let modelRuntime: ModelRuntime;
+let model: Model<Api>;
+let workspaceDir: string;
+let piDir: string;
+const openSessions: AgentSession[] = [];
+
+beforeAll(async () => {
+  authDir = await mkdtemp(join(tmpdir(), "tachi-mcp-int-auth-"));
+  const authPath = join(authDir, "auth.json");
+  await writeFile(authPath, JSON.stringify({ anthropic: { type: "api_key", key: "test-key" } }));
+  modelRuntime = await ModelRuntime.create({ authPath });
+  const resolved = modelRuntime.getModel(MODEL.provider, MODEL.id);
+  if (resolved == null) throw new Error(`Missing model ${MODEL.provider}/${MODEL.id}`);
+  model = resolved;
+});
+
+afterAll(async () => {
+  await rm(authDir, { recursive: true, force: true });
+});
+
+beforeEach(async () => {
+  workspaceDir = await mkdtemp(join(tmpdir(), "tachi-mcp-int-ws-"));
+  piDir = join(workspaceDir, ".tachikoma", "pi");
+  await mkdir(join(piDir, "sessions"), { recursive: true });
+});
+
+afterEach(async () => {
+  for (const session of openSessions.splice(0)) {
+    await disposeSession(session);
+  }
+  await rm(workspaceDir, { recursive: true, force: true });
+});
+
+interface OpenTestSessionOptions {
+  bare?: boolean;
+  bindBackgroundFactories?: boolean;
+  tools?: string[];
+  forkFromFile?: string;
+  extraFactories?: ExtensionFactory[];
+  createTransport: McpTransportFactory;
+  requests: RecordedRequest[];
+  turns: ScriptedTurn[];
+}
+
+const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSession> => {
+  const settingsManager = SettingsManager.create(workspaceDir, piDir);
+  const selection = {
+    bare: options.bare,
+    bindBackgroundFactories: options.bindBackgroundFactories,
+    tools: options.tools,
+  };
+  const piBuiltins = selectPiBuiltinExtensions(selection, {
+    piDir,
+    log: fakeLogger(),
+    mcpOptions: { createTransport: options.createTransport, startupWaitMs: 2_000 },
+  });
+
+  const loader = new DefaultResourceLoader({
+    cwd: workspaceDir,
+    agentDir: piDir,
+    settingsManager,
+    extensionFactories: [...piBuiltins, ...(options.extraFactories ?? [])],
+    systemPromptOverride: () => "You are Tachikoma test assistant.",
+    noSkills: true,
+    noContextFiles: true,
+  });
+  await loader.reload();
+
+  const defaultToolModifiers =
+    options.tools == null && shouldLoadPiBuiltins(selection)
+      ? resolveDefaultToolModifiers(settingsManager.getSettings().defaultTools)
+      : [];
+  const effectiveTools =
+    options.tools ?? (defaultToolModifiers.length > 0 ? defaultToolModifiers : undefined);
+
+  const sessionManager =
+    options.forkFromFile != null
+      ? SessionManager.forkFrom(options.forkFromFile, workspaceDir, join(piDir, "sessions"))
+      : SessionManager.create(workspaceDir, join(piDir, "sessions"));
+
+  const { session } = await createAgentSession({
+    cwd: workspaceDir,
+    agentDir: piDir,
+    model,
+    ...(effectiveTools != null ? { tools: effectiveTools } : {}),
+    resourceLoader: loader,
+    sessionManager,
+    settingsManager,
+    modelRuntime,
+  });
+  session.agent.streamFunction = scriptedStream(options.requests, options.turns);
+  await session.bindExtensions({});
+  openSessions.push(session);
+  return session;
+};
+
+describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
+  it("connects direct MCP servers across main, fork, and background sessions with dual direct+codemode reachability and clean shutdown (AC2, AC5, AC9)", async () => {
+    await writeFile(
+      join(piDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          greeter: {
+            command: "mock-greeter",
+            exposure: "direct",
+            description: "Greeting tools",
+          },
+        },
+      }),
+    );
+
+    const { factory, handles } = createInMemoryTransportFactory({
+      greeter: {
+        tools: [
+          {
+            name: "greet",
+            description: "Greet a person by name",
+            inputSchema: {
+              type: "object",
+              properties: { name: { type: "string" } },
+              required: ["name"],
+            },
+            call: (args) => `Hello, ${String(args.name)}!`,
+          },
+        ],
+      },
+    });
+
+    // 1. Main session: direct call AND codemode call in the same session.
+    const mainRequests: RecordedRequest[] = [];
+    const main = await openTestSession({
+      createTransport: factory,
+      requests: mainRequests,
+      turns: [
+        () => [
+          {
+            type: "toolCall",
+            id: "c1",
+            name: "mcp__greeter__greet",
+            arguments: { name: "Direct" },
+          },
+          {
+            type: "toolCall",
+            id: "c2",
+            name: "codemode",
+            arguments: { code: 'return await tools.mcp__greeter__greet({ name: "Script" });' },
+          },
+        ],
+      ],
+    });
+
+    await main.prompt("say hi both ways");
+
+    expect(mainRequests[0]?.toolNames).toContain("mcp__greeter__greet");
+    expect(mainRequests[0]?.toolNames).toContain("codemode");
+    expect(mainRequests[0]?.toolNames).toContain("tool_search");
+
+    const results = mainRequests[1]?.toolResults ?? [];
+    const directRes = results.find((r) => r.toolName === "mcp__greeter__greet");
+    const codeRes = results.find((r) => r.toolName === "codemode");
+    expect(directRes?.isError).toBe(false);
+    expect(directRes?.text).toContain("Hello, Direct!");
+    expect(codeRes?.isError).toBe(false);
+    expect(codeRes?.text).toContain("Hello, Script!");
+
+    const mainFile = main.sessionFile;
+    expect(mainFile).toBeTruthy();
+
+    // Clean disposal closes the MCP transport via session_shutdown (AC9).
+    await disposeSession(main);
+    openSessions.splice(openSessions.indexOf(main), 1);
+    expect(handles[0]?.closed).toBe(1);
+
+    // 2. Unrestricted fork session gets the MCP server too (AC2).
+    const forkRequests: RecordedRequest[] = [];
+    const fork = await openTestSession({
+      forkFromFile: mainFile,
+      createTransport: factory,
+      requests: forkRequests,
+      turns: [],
+    });
+    await fork.prompt("fork turn");
+    expect(forkRequests[0]?.toolNames).toContain("mcp__greeter__greet");
+    expect(forkRequests[0]?.toolNames).toContain("codemode");
+
+    // 3. Background task session gets the MCP server too (AC2).
+    const bgRequests: RecordedRequest[] = [];
+    const bg = await openTestSession({
+      bare: true,
+      bindBackgroundFactories: true,
+      createTransport: factory,
+      requests: bgRequests,
+      turns: [],
+    });
+    await bg.prompt("background turn");
+    expect(bgRequests[0]?.toolNames).toContain("mcp__greeter__greet");
+    expect(bgRequests[0]?.toolNames).toContain("codemode");
+  });
+
+  it("exposes codemode/deferred MCP tools in <mcp_servers> ahead of provideContext, supports codemode scripts, and loads via tool_search without removing codemode access (AC6)", async () => {
+    await writeFile(
+      join(piDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          docs: {
+            command: "mock-docs",
+            description: "Search internal docs",
+          },
+          calendar: {
+            command: "mock-calendar",
+            exposure: "deferred",
+            description: "Read calendar events",
+          },
+        },
+      }),
+    );
+
+    const { factory } = createInMemoryTransportFactory({
+      docs: {
+        instructions: "Use lookup to fetch docs.",
+        tools: [
+          {
+            name: "lookup",
+            description: "Look up a documentation page by topic",
+            inputSchema: {
+              type: "object",
+              properties: { topic: { type: "string" } },
+              required: ["topic"],
+            },
+            call: (args) => `Doc(${String(args.topic)})`,
+          },
+        ],
+      },
+      calendar: {
+        tools: [
+          {
+            name: "list_events",
+            description: "List upcoming calendar events",
+            inputSchema: { type: "object", properties: {} },
+            call: () => "No events today",
+          },
+        ],
+      },
+    });
+
+    const requests: RecordedRequest[] = [];
+    const session = await openTestSession({
+      createTransport: factory,
+      extraFactories: [provideContext("[SOUL context marker]")],
+      requests,
+      turns: [
+        // Turn 1: call docs via codemode AND load lookup via tool_search.
+        () => [
+          {
+            type: "toolCall",
+            id: "c1",
+            name: "codemode",
+            arguments: { code: 'return await tools.mcp__docs__lookup({ topic: "first" });' },
+          },
+          {
+            type: "toolCall",
+            id: "c2",
+            name: "tool_search",
+            arguments: { query: "lookup documentation" },
+          },
+        ],
+        // Turn 2: call loaded mcp__docs__lookup directly AND again via codemode.
+        () => [
+          {
+            type: "toolCall",
+            id: "c3",
+            name: "mcp__docs__lookup",
+            arguments: { topic: "direct-after-search" },
+          },
+          {
+            type: "toolCall",
+            id: "c4",
+            name: "codemode",
+            arguments: {
+              code: 'return await tools.mcp__docs__lookup({ topic: "code-after-search" });',
+            },
+          },
+        ],
+      ],
+    });
+
+    await session.prompt("find docs");
+
+    // Turn 1: codemode & tool_search active, MCP tools deferred, <mcp_servers> preserved with SOUL context.
+    expect(requests[0]?.toolNames).toContain("codemode");
+    expect(requests[0]?.toolNames).toContain("tool_search");
+    expect(requests[0]?.toolNames).not.toContain("mcp__docs__lookup");
+    expect(requests[0]?.toolNames).not.toContain("mcp__calendar__list_events");
+    expect(requests[0]?.systemText).toContain("<mcp_servers>");
+    expect(requests[0]?.systemText).toContain("mcp__docs");
+    expect(requests[0]?.systemText).toContain("mcp__calendar");
+    expect(requests[0]?.systemText).toContain("[SOUL context marker]");
+
+    // Turn 2: tool_search loaded mcp__docs__lookup into declared tools.
+    expect(requests[1]?.toolNames).toContain("mcp__docs__lookup");
+    const turn2Code = requests[1]?.toolResults.find((r) => r.toolName === "codemode");
+    expect(turn2Code?.text).toContain("Doc(first)");
+
+    // Turn 3: both direct call and post-load codemode call succeeded.
+    const turn3Results = requests[2]?.toolResults ?? [];
+    expect(
+      turn3Results.some(
+        (r) => r.toolName === "mcp__docs__lookup" && r.text.includes("Doc(direct-after-search)"),
+      ),
+    ).toBe(true);
+    expect(
+      turn3Results.some(
+        (r) => r.toolName === "codemode" && r.text.includes("Doc(code-after-search)"),
+      ),
+    ).toBe(true);
+  });
+
+  it("degrades gracefully when one server fails to connect and writes MCP logs to {piDir}/mcp.log (AC3, AC4)", async () => {
+    await writeFile(
+      join(piDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          broken: { command: "missing-binary", exposure: "direct" },
+          healthy: { command: "mock-healthy", exposure: "direct" },
+        },
+      }),
+    );
+
+    const { factory } = createInMemoryTransportFactory({
+      broken: { failStart: true, tools: [] },
+      healthy: {
+        logOnInit: { level: "info", logger: "boot", data: "healthy server online" },
+        tools: [
+          {
+            name: "ping",
+            description: "Ping",
+            inputSchema: { type: "object", properties: {} },
+            call: () => "pong",
+          },
+        ],
+      },
+    });
+
+    const requests: RecordedRequest[] = [];
+    const session = await openTestSession({
+      createTransport: factory,
+      requests,
+      turns: [],
+    });
+
+    await session.prompt("check health");
+
+    expect(requests[0]?.toolNames).toContain("mcp__healthy__ping");
+    const mcpLog = await readFile(join(piDir, "mcp.log"), "utf8");
+    expect(mcpLog).toContain("[healthy]");
+    expect(mcpLog).toContain("healthy server online");
+  });
+
+  it("skips built-ins on built-in-only fork allowlists and loads+filters when an allowlist names MCP tools (AC7)", async () => {
+    await writeFile(
+      join(piDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          docs: { command: "mock-docs", exposure: "direct" },
+        },
+      }),
+    );
+
+    const { factory, handles } = createInMemoryTransportFactory({
+      docs: {
+        tools: [
+          {
+            name: "read_doc",
+            description: "Read doc",
+            inputSchema: { type: "object", properties: {} },
+            call: () => "ok",
+          },
+        ],
+      },
+    });
+
+    // Built-in-only allowlist (like FILE_EDIT_TOOLS): built-ins skipped, zero MCP connections opened.
+    const restrictedRequests: RecordedRequest[] = [];
+    const restricted = await openTestSession({
+      tools: ["read", "edit", "write"],
+      createTransport: factory,
+      requests: restrictedRequests,
+      turns: [],
+    });
+    await restricted.prompt("edit only");
+    expect(handles).toHaveLength(0);
+    expect(restrictedRequests[0]?.toolNames).toEqual(["read", "edit", "write"]);
+
+    // Allowlist naming an MCP pattern: built-ins load, server connects, only matching tools declared.
+    const mcpAllowedRequests: RecordedRequest[] = [];
+    const mcpAllowed = await openTestSession({
+      tools: ["read", "mcp__docs__*"],
+      createTransport: factory,
+      requests: mcpAllowedRequests,
+      turns: [],
+    });
+    await mcpAllowed.prompt("read docs");
+    expect(handles.length).toBeGreaterThan(0);
+    expect(mcpAllowedRequests[0]?.toolNames).toContain("read");
+    expect(mcpAllowedRequests[0]?.toolNames).toContain("mcp__docs__read_doc");
+    expect(mcpAllowedRequests[0]?.toolNames).not.toContain("codemode");
+    expect(mcpAllowedRequests[0]?.toolNames).not.toContain("bash");
+  });
+
+  it("honors settings.json -builtin:* exclusions, defaultTools overrides, and third-party replaceable: true replacement (AC8)", async () => {
+    const { factory } = createInMemoryTransportFactory({});
+
+    // 1. -builtin:codemode removes codemode from registered AND active tools.
+    await writeFile(
+      join(piDir, "settings.json"),
+      JSON.stringify({ extensions: ["-builtin:codemode"] }),
+    );
+    const s1 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
+    expect(s1.getAllTools().map((t) => t.name)).not.toContain("codemode");
+    expect(s1.getActiveToolNames()).not.toContain("codemode");
+    expect(s1.getActiveToolNames()).toContain("tool_search");
+
+    // 2. defaultTools: ["-tool_search"] keeps tool_search registered but inactive.
+    await writeFile(
+      join(piDir, "settings.json"),
+      JSON.stringify({ defaultTools: ["-tool_search"] }),
+    );
+    const s2 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
+    expect(s2.getAllTools().map((t) => t.name)).toContain("tool_search");
+    expect(s2.getActiveToolNames()).not.toContain("tool_search");
+    expect(s2.getActiveToolNames()).toContain("codemode");
+
+    // 3. Explicit plain defaultTools: ["read", "bash"] disables auto-activation of codemode & tool_search.
+    await writeFile(
+      join(piDir, "settings.json"),
+      JSON.stringify({ defaultTools: ["read", "bash"] }),
+    );
+    const s3 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
+    expect(s3.getActiveToolNames()).not.toContain("codemode");
+    expect(s3.getActiveToolNames()).not.toContain("tool_search");
+
+    // 4. Third-party extension registering /mcp replaces builtin:mcp without conflict.
+    await writeFile(join(piDir, "settings.json"), JSON.stringify({}));
+    const customMcpReplacement: ExtensionFactory = (pi) => {
+      pi.registerCommand("mcp", {
+        description: "Third-party MCP manager",
+        handler: async () => {},
+      });
+    };
+    const { factory: spyFactory, handles: spyHandles } = createInMemoryTransportFactory({
+      ignored: { tools: [] },
+    });
+    await writeFile(
+      join(piDir, "mcp.json"),
+      JSON.stringify({ mcpServers: { ignored: { command: "mock" } } }),
+    );
+    const s4 = await openTestSession({
+      createTransport: spyFactory,
+      extraFactories: [customMcpReplacement],
+      requests: [],
+      turns: [],
+    });
+    await s4.prompt("check replacement");
+    expect(spyHandles).toHaveLength(0);
+  });
+});

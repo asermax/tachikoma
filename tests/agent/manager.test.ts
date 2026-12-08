@@ -72,6 +72,10 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
     });
 
   return {
+    CONFIG_DIR_NAME: ".pi",
+    createCodemodeExtension: vi.fn(() => vi.fn()),
+    createToolSearchExtension: vi.fn(() => vi.fn()),
+    createMcpExtension: vi.fn(() => vi.fn()),
     ModelRuntime: {
       create: (options?: Record<string, unknown>) => h.modelRuntimeCreate(options),
     },
@@ -83,7 +87,12 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
       }
     },
     SettingsManager: {
-      create: vi.fn((root: string, piDir: string) => ({ kind: "settings", root, piDir })),
+      create: vi.fn((root: string, piDir: string) => ({
+        kind: "settings",
+        root,
+        piDir,
+        getSettings: () => ({}),
+      })),
     },
     SessionManager: {
       inMemory: fakeSessionManager("inMemory"),
@@ -634,7 +643,7 @@ describe("AgentManager.open", () => {
     expect(sessionArgs.customTools).toBe(customTools);
   });
 
-  it("omits tools and customTools when not provided", async () => {
+  it("activates codemode and tool_search via default modifiers when tools are omitted on non-bare sessions, and omits tools on bare sessions", async () => {
     const manager = await AgentManager.create(
       makeWorkspace(),
       makeConfig(),
@@ -643,10 +652,71 @@ describe("AgentManager.open", () => {
     );
 
     await manager.open();
+    const mainArgs = createAgentSessionMock.mock.calls[0][0];
+    expect(mainArgs.tools).toEqual(["+codemode", "+tool_search"]);
+    expect(mainArgs).not.toHaveProperty("customTools");
 
-    const sessionArgs = createAgentSessionMock.mock.calls[0][0];
-    expect(sessionArgs).not.toHaveProperty("tools");
-    expect(sessionArgs).not.toHaveProperty("customTools");
+    await manager.open({ bare: true });
+    const bareArgs = createAgentSessionMock.mock.calls[1][0];
+    expect(bareArgs).not.toHaveProperty("tools");
+    expect(bareArgs).not.toHaveProperty("customTools");
+  });
+
+  it("loads pi built-in extensions ahead of Tachikoma factories on non-bare sessions and skips them on bare or built-in-only sessions", async () => {
+    const manager = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig(),
+      makeSources(),
+      makeLog(),
+    );
+
+    await manager.open();
+    const mainFactories = capturedLoaderOptions[0]?.extensionFactories as Array<
+      Record<string, unknown>
+    >;
+    expect(mainFactories.slice(0, 3).map((entry) => entry.name)).toEqual([
+      "codemode",
+      "tool-search",
+      "mcp",
+    ]);
+    expect(capturedLoaderOptions[0]?.settingsManager).toBe(manager.settingsManager);
+
+    await manager.open({ tools: ["read", "edit", "write"] });
+    const fileOnlyFactories = capturedLoaderOptions[1]?.extensionFactories as unknown[];
+    expect(fileOnlyFactories).toHaveLength(1);
+
+    await manager.open({ bare: true });
+    const bareFactories = capturedLoaderOptions[2]?.extensionFactories as unknown[];
+    expect(bareFactories).toEqual([]);
+
+    await manager.open({ bare: true, bindBackgroundFactories: true });
+    const bgFactories = capturedLoaderOptions[3]?.extensionFactories as Array<
+      Record<string, unknown>
+    >;
+    expect(bgFactories.slice(0, 3).map((entry) => entry.name)).toEqual([
+      "codemode",
+      "tool-search",
+      "mcp",
+    ]);
+  });
+
+  it("logs extension runtime errors via bindExtensions onError", async () => {
+    const log = makeLog();
+    const session = makeSession();
+    createAgentSessionMock.mockResolvedValue({ session, modelFallbackMessage: null });
+    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+
+    await manager.open();
+
+    const bindings = session.bindExtensions.mock.calls[0]?.[0] as {
+      onError?: (err: { extensionPath: string; event: string; error: string }) => void;
+    };
+    expect(bindings.onError).toBeTypeOf("function");
+    bindings.onError?.({ extensionPath: "builtin:mcp", event: "session_start", error: "boom" });
+    expect(log.warn).toHaveBeenCalledWith(
+      { extensionPath: "builtin:mcp", event: "session_start", err: "boom" },
+      "pi extension error",
+    );
   });
 
   it("logs a warning when pi reports a model fallback", async () => {

@@ -1,0 +1,154 @@
+import { join } from "node:path";
+import {
+  createCodemodeExtension,
+  createMcpExtension,
+  createToolSearchExtension,
+  type InlineExtension,
+  type McpExtensionOptions,
+} from "@earendil-works/pi-coding-agent";
+
+import type { Logger } from "../log.ts";
+import { loadWorkspaceMcpConfig } from "./mcp-config.ts";
+
+/**
+ * pi's 8 non-MCP built-in tool names (`allToolNames` in pi's `dist/core/tools/index.js`, not
+ * root-exported from `@earendil-works/pi-coding-agent`). Used by
+ * {@link canToolsAllowlistReachBuiltins} to recognize explicit file/shell-only allowlists (e.g.
+ * `FILE_EDIT_TOOLS` on nightly extraction forks) that can never invoke `codemode`, `tool_search`,
+ * or any MCP tool. Re-verify on every pi SDK upgrade (see `docs/reference/pi-sdk-notes.md`).
+ */
+const PI_NON_MCP_BUILTIN_TOOLS = new Set([
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+]);
+
+/** Tool-list modifier syntax (`+name` / `-name`) accepted by pi's `defaultTools` and `tools`. */
+const isToolModifier = (entry: string): boolean => entry.startsWith("+") || entry.startsWith("-");
+
+/** Tools activated by default on sessions that load pi's built-in extensions. */
+const DEFAULT_BUILTIN_TOOLS = ["codemode", "tool_search"] as const;
+
+/**
+ * Whether an explicit `tools` allowlist on a non-bare session can reach pi's built-in extensions
+ * (`codemode`, `tool_search`, or `mcp__*` tools).
+ *
+ * Returns `true` when `tools` is omitted, uses `+`/`-` modifiers, or includes any entry outside
+ * {@link PI_NON_MCP_BUILTIN_TOOLS} (such as `codemode`, `tool_search`, `mcp__docs__*`, `*`, or
+ * custom tool names). Returns `false` for `[]` or built-in-only allowlists like `FILE_EDIT_TOOLS`,
+ * preventing nightly per-branch extraction forks from spawning unused MCP server subprocesses.
+ */
+export const canToolsAllowlistReachBuiltins = (tools: readonly string[] | undefined): boolean => {
+  if (tools == null) return true;
+  if (tools.length === 0) return false;
+  return tools.some((entry) => isToolModifier(entry) || !PI_NON_MCP_BUILTIN_TOOLS.has(entry));
+};
+
+/**
+ * Compute `+codemode` / `+tool_search` modifiers to pass as `createAgentSession`'s `tools` option
+ * when a session loads pi's built-in extensions and omits an explicit `options.tools`.
+ *
+ * Respects operator preferences in `settings.json`'s `defaultTools`:
+ * - unset → `["+codemode", "+tool_search"]`
+ * - modifier-only list (`["+grep"]`, `["-codemode"]`, …) → adds each default tool unless the
+ *   operator explicitly excluded it with `-<name>`
+ * - explicit plain replacement (any non-modifier entry, or `[]`) → `[]`, letting the operator's
+ *   exact list win unchanged
+ */
+export const resolveDefaultToolModifiers = (configuredDefaultTools: unknown): string[] => {
+  if (configuredDefaultTools === undefined) {
+    return DEFAULT_BUILTIN_TOOLS.map((name) => `+${name}`);
+  }
+  // pi does not validate settings.json — mirror SettingsManager.getDefaultTools(), which treats
+  // non-arrays as an empty replacement list and ignores non-string entries rather than throwing.
+  if (!Array.isArray(configuredDefaultTools)) return [];
+
+  const entries = configuredDefaultTools.filter(
+    (entry): entry is string => typeof entry === "string",
+  );
+  const isModifierOnly = entries.length > 0 && entries.every(isToolModifier);
+  if (!isModifierOnly) return [];
+
+  const isExcluded = (name: string): boolean => {
+    let excluded = false;
+    for (const entry of entries) {
+      if (entry === `-${name}`) excluded = true;
+      else if (entry === `+${name}`) excluded = false;
+    }
+    return excluded;
+  };
+  return DEFAULT_BUILTIN_TOOLS.filter((name) => !isExcluded(name)).map((name) => `+${name}`);
+};
+
+export interface PiBuiltinSelectionOptions {
+  bare?: boolean;
+  bindBackgroundFactories?: boolean;
+  tools?: readonly string[];
+}
+
+export interface PiBuiltinDeps {
+  /** Dedicated pi agent dir (`{workspace}/.tachikoma/pi`). */
+  piDir: string;
+  /** Component logger for `mcp.json` warnings. */
+  log: Logger;
+  /** Optional MCP extension overrides (e.g. an in-memory transport factory in offline tests). */
+  mcpOptions?: Partial<McpExtensionOptions>;
+}
+
+/**
+ * Whether a session with `options` should load pi's SDK-exported built-in extensions (`codemode`,
+ * `tool-search`, `mcp`):
+ * - background task sessions (`bindBackgroundFactories: true`) → yes
+ * - non-bare sessions (main trunk and forks) whose `tools` allowlist can reach built-ins → yes
+ * - built-in-only forks (e.g. `FILE_EDIT_TOOLS`), pure `bare` side runs (`shadowFork`, goal
+ *   extraction, commit/resolve), and `bindSubagentFactories` delegated subagents → no
+ */
+export const shouldLoadPiBuiltins = (options: PiBuiltinSelectionOptions): boolean =>
+  options.bindBackgroundFactories === true ||
+  (options.bare !== true && canToolsAllowlistReachBuiltins(options.tools));
+
+/**
+ * Build pi's SDK-exported built-in extensions (`codemode`, `tool-search`, `mcp`) using pi's own
+ * CLI `InlineExtension` descriptor shape (`replaceable: true, builtin: true`):
+ * - `builtin: true`: registers as `builtin:<name>`, loads ahead of inline factories (so
+ *   `builtin:mcp`'s `before_agent_start` populates `<mcp_servers>` before Tachikoma's
+ *   `provideContext` freezes the prompt), and honors `-builtin:<name>` in `settings.json`.
+ * - `replaceable: true`: yields cleanly when a third-party extension claims `/mcp`, `codemode`,
+ *   or `tool_search`.
+ *
+ * `llama.cpp` is CLI-only (not exported from `@earendil-works/pi-coding-agent`) and omitted.
+ */
+export const selectPiBuiltinExtensions = (
+  options: PiBuiltinSelectionOptions,
+  deps: PiBuiltinDeps,
+): InlineExtension[] => {
+  if (!shouldLoadPiBuiltins(options)) return [];
+
+  const { piDir, log, mcpOptions } = deps;
+
+  return [
+    { name: "codemode", factory: createCodemodeExtension(), replaceable: true, builtin: true },
+    { name: "tool-search", factory: createToolSearchExtension(), replaceable: true, builtin: true },
+    {
+      name: "mcp",
+      factory: createMcpExtension({
+        loadConfig: (ctx) =>
+          loadWorkspaceMcpConfig({
+            agentDir: piDir,
+            cwd: ctx.cwd,
+            projectTrusted: ctx.isProjectTrusted(),
+            log,
+          }),
+        logPath: join(piDir, "mcp.log"),
+        ...mcpOptions,
+      }),
+      replaceable: true,
+      builtin: true,
+    },
+  ];
+};

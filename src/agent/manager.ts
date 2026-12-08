@@ -17,8 +17,14 @@ import type { AgentExtensionFactory } from "../extensions/api.ts";
 import type { Logger } from "../log.ts";
 import { localIsoDate } from "../util/dates.ts";
 import type { Workspace } from "../workspace.ts";
+import { disposeSession } from "./dispose.ts";
 import { forceLoadSkillsFactory } from "./force-load-skills.ts";
 import { type ModelTier, ModelTiers } from "./models.ts";
+import {
+  resolveDefaultToolModifiers,
+  selectPiBuiltinExtensions,
+  shouldLoadPiBuiltins,
+} from "./pi-builtins.ts";
 import { buildMainSystemPrompt } from "./prompts.ts";
 import { lastAssistantText } from "./side-run.ts";
 
@@ -264,7 +270,21 @@ export class AgentManager {
       options.systemPrompt ??
       (!bare ? buildMainSystemPrompt({ workspaceRoot: workspace.root, dateHeader }) : undefined);
 
+    const builtinSelection = {
+      bare,
+      bindBackgroundFactories: options.bindBackgroundFactories,
+      tools: options.tools,
+    };
+    const piBuiltins = selectPiBuiltinExtensions(builtinSelection, {
+      piDir: workspace.piDir,
+      log: this.log,
+    });
+
     const extensionFactories = [
+      // Pi's SDK-exported built-ins (`codemode`, `tool-search`, `mcp`) load as `builtin: true`
+      // extensions ahead of Tachikoma's inline factories so `builtin:mcp`'s `before_agent_start`
+      // populates `<mcp_servers>` before `provideContext` renders the system prompt.
+      ...piBuiltins,
       ...selectExtensionFactories({ ...options, bare }, this.sources),
       // The force-load injection binds even for bare sessions — it is the run's grounding, not a
       // capability slice, so it rides alongside whatever the selection resolved (never replaces).
@@ -276,6 +296,7 @@ export class AgentManager {
     const loader = new DefaultResourceLoader({
       cwd: workspace.root,
       agentDir: workspace.piDir,
+      settingsManager: this.settingsManager,
       extensionFactories,
       ...(systemPromptOverride != null ? { systemPromptOverride: () => systemPromptOverride } : {}),
       ...(options.isolatePrompt === true ? isolatedLoaderOptions() : {}),
@@ -284,6 +305,16 @@ export class AgentManager {
         : {}),
     });
     await loader.reload();
+
+    // Activate `codemode` and `tool_search` by default on sessions that load pi built-ins without
+    // an explicit `options.tools`, using `+name` modifiers so `allowedToolNames` stays unset and
+    // operator `settings.json` overrides (`defaultTools` exclusions or plain replacements) win.
+    const defaultToolModifiers =
+      options.tools == null && shouldLoadPiBuiltins(builtinSelection)
+        ? resolveDefaultToolModifiers(this.settingsManager.getSettings?.().defaultTools)
+        : [];
+    const effectiveTools =
+      options.tools ?? (defaultToolModifiers.length > 0 ? defaultToolModifiers : undefined);
 
     const sessionManager =
       options.inMemory === true
@@ -311,7 +342,7 @@ export class AgentManager {
       agentDir: workspace.piDir,
       ...(configured != null ? { model: configured.model } : {}),
       ...(configured?.thinkingLevel != null ? { thinkingLevel: configured.thinkingLevel } : {}),
-      ...(options.tools != null ? { tools: options.tools } : {}),
+      ...(effectiveTools != null ? { tools: effectiveTools } : {}),
       ...(options.customTools != null ? { customTools: options.customTools } : {}),
       resourceLoader: loader,
       sessionManager,
@@ -323,10 +354,18 @@ export class AgentManager {
       this.log.warn({ modelFallbackMessage }, "model fallback on session open");
     }
 
-    // Fire bindExtensions so pi emits resources_discover, which lets the skills extension
-    // contribute the workspace skills/ directory. Without this, only npm-packaged skills
-    // (like context7) are visible to the proactive classifier.
-    await session.bindExtensions({});
+    // Fire bindExtensions so pi emits session_start (connecting configured MCP servers) and
+    // resources_discover (letting the skills extension contribute workspace skills/). Leave
+    // uiContext unset so ctx.hasUI() stays false in headless/Telegram sessions, while routing
+    // extension runtime errors to Tachikoma's logger.
+    await session.bindExtensions({
+      onError: (error) => {
+        this.log.warn(
+          { extensionPath: error.extensionPath, event: error.event, err: error.error },
+          "pi extension error",
+        );
+      },
+    });
 
     return session;
   }
@@ -373,7 +412,12 @@ export class AgentManager {
 
         throw error;
       } finally {
-        session.dispose();
+        await disposeSession(session).catch((disposeError) => {
+          this.log.warn(
+            { err: disposeError, sourceSessionFile },
+            "failed to dispose fork-and-continue session",
+          );
+        });
       }
 
       this.log.debug(
@@ -467,8 +511,13 @@ export class AgentManager {
         return lastAssistantText(session.messages);
       },
       dispose: async () => {
-        session.dispose();
-        await rm(forkedFile, { force: true });
+        // The temporary fork file must go whether or not shutdown handlers throw: disposeSession
+        // itself always calls session.dispose(), so only the file removal needs the guard.
+        try {
+          await disposeSession(session);
+        } finally {
+          await rm(forkedFile, { force: true });
+        }
       },
     };
   }
