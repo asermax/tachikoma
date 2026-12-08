@@ -9,7 +9,7 @@ Tachikoma needs an agent runtime that is native to TypeScript, embeds in-process
 
 ## Decision
 
-Build on the **pi agent SDK** (`@earendil-works/pi-coding-agent`), embedded via `createAgentSession`, with `@earendil-works/pi-ai` for side-channel completions (boundary detection, summaries, extraction). The version is **pinned exact** (currently 1.8.0, with `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` pinned to the same version) and re-verified against the shipped docs and `.d.ts` on every upgrade.
+Build on the **pi agent SDK** (`@earendil-works/pi-coding-agent`), embedded via `createAgentSession`, with `@earendil-works/pi-ai` for side-channel completions (boundary detection, summaries, extraction). The version is **pinned exact** (currently 1.8.0, with `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core` and `@earendil-works/pi-mcp` pinned to the same version) and re-verified against the shipped docs and `.d.ts` on every upgrade.
 
 Key properties driving the choice:
 
