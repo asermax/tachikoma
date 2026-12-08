@@ -18,6 +18,10 @@ describe("formatToolActivity", () => {
     expect(formatToolActivity("delegate_to_agent", { agent: "explorer" })).toBe(
       "Delegating to explorer",
     );
+    expect(formatToolActivity("codemode", { code: "return 1" })).toBe("Running script");
+    expect(formatToolActivity("tool_search", { query: "calendar" })).toBe(
+      "Searching tools: 'calendar'",
+    );
   });
 
   it("uses sensible placeholders when args are missing", () => {
@@ -98,6 +102,26 @@ describe("summarizeToolActivities", () => {
     expect(summarizeToolActivities([{ toolName: "read", args: { path: "/a/b/file.ts" } }])).toBe(
       "Reading `file.ts`",
     );
+    expect(summarizeToolActivities([{ toolName: "codemode", args: { code: "return 1" } }])).toBe(
+      "Running a script",
+    );
+    expect(
+      summarizeToolActivities([{ toolName: "tool_search", args: { query: "calendar" } }]),
+    ).toBe("Searching tools for `calendar`");
+    expect(
+      summarizeToolActivities([
+        { toolName: "codemode", args: {} },
+        { toolName: "codemode", args: {} },
+        { toolName: "codemode", args: {} },
+      ]),
+    ).toBe("Running 3 scripts");
+    expect(
+      summarizeToolActivities([
+        { toolName: "tool_search", args: {} },
+        { toolName: "tool_search", args: {} },
+        { toolName: "tool_search", args: {} },
+      ]),
+    ).toBe("Running 3 tool searches");
   });
 
   it("falls back to generic phrasings when known-tool args are missing", () => {

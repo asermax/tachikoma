@@ -64,6 +64,8 @@ const TOOL_DISPLAY: Record<string, (args: ToolArgs) => string> = {
   write: (args) => `Writing ${asString(args.path)}`,
   ls: (args) => `Listing ${asString(args.path)}`,
   delegate_to_agent: (args) => delegateLabel(args, "Delegating"),
+  codemode: () => "Running script",
+  tool_search: (args) => `Searching tools: '${asString(args.query)}'`,
 };
 
 /**
@@ -124,6 +126,9 @@ const TOOL_SUMMARY: Record<string, (args: ToolArgs) => string> = {
   ls: (args) =>
     typeof args.path === "string" ? `listing ${code(basename(args.path))}` : "listing a directory",
   delegate_to_agent: (args) => delegateLabel(args, "delegating"),
+  codemode: () => "running a script",
+  tool_search: (args) =>
+    typeof args.query === "string" ? `searching tools for ${code(args.query)}` : "searching tools",
 };
 
 // Aggregated phrasing for a tool used more than twice in one segment.
@@ -136,6 +141,8 @@ const TOOL_AGGREGATE: Record<string, (count: number) => string> = {
   write: (count) => `writing ${count} files`,
   ls: (count) => `listing ${count} directories`,
   delegate_to_agent: (count) => `delegating to ${count} agents`,
+  codemode: (count) => `running ${count} scripts`,
+  tool_search: (count) => `running ${count} tool searches`,
 };
 
 const summaryPhrase = (toolName: string, args: ToolArgs): string => {
