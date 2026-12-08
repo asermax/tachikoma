@@ -31,9 +31,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import { disposeSession } from "../../src/agent/dispose.ts";
 import {
-  resolveDefaultToolModifiers,
+  PI_NON_MCP_BUILTIN_TOOLS,
+  resolveSessionTools,
   selectPiBuiltinExtensions,
-  shouldLoadPiBuiltins,
 } from "../../src/agent/pi-builtins.ts";
 import { provideContext } from "../../src/agent/system-prompt-section.ts";
 import { fakeLogger } from "../git/helpers.ts";
@@ -60,9 +60,8 @@ interface MockMcpServerSpec {
   logOnInit?: { level: string; logger: string; data: string };
 }
 
+/** Per-transport counters the suite asserts on, in the order transports were created. */
 interface TransportHandle {
-  server: string;
-  started: number;
   closed: number;
 }
 
@@ -87,7 +86,7 @@ const createInMemoryTransportFactory = (
 
   const factory: McpTransportFactory = (entry: McpServerEntry) => {
     const spec = specs[entry.name];
-    const handle: TransportHandle = { server: entry.name, started: 0, closed: 0 };
+    const handle: TransportHandle = { closed: 0 };
     handles.push(handle);
 
     const messageListeners = new Set<(message: JsonRpcMsg) => void>();
@@ -100,7 +99,6 @@ const createInMemoryTransportFactory = (
 
     return {
       async start() {
-        handle.started += 1;
         if (spec == null || spec.failStart) {
           throw new Error(`mock server "${entry.name}" unavailable`);
         }
@@ -230,6 +228,8 @@ const scriptedStream = (
         : [{ type: "text", text: "Done." }];
     const hasToolCalls = content.some((block) => block.type === "toolCall");
 
+    const stopReason: AssistantMessage["stopReason"] = hasToolCalls ? "toolUse" : "stop";
+
     const message: AssistantMessage = {
       role: "assistant",
       content,
@@ -244,13 +244,13 @@ const scriptedStream = (
         totalTokens: 2,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
-      stopReason: hasToolCalls ? "toolUse" : "stop",
+      stopReason,
       timestamp: Date.now(),
     };
 
     const stream = createAssistantMessageEventStream();
     stream.push({ type: "start", partial: message });
-    stream.push({ type: "done", reason: hasToolCalls ? "toolUse" : "stop", message });
+    stream.push({ type: "done", reason: stopReason, message });
     return stream;
   };
 };
@@ -262,11 +262,22 @@ let workspaceDir: string;
 let piDir: string;
 const openSessions: AgentSession[] = [];
 
+/** Write a JSON file (`mcp.json`, `settings.json`) into the pi agent dir. */
+const writePiConfig = async (name: string, data: unknown): Promise<void> => {
+  await writeFile(join(piDir, name), JSON.stringify(data));
+};
+
 beforeAll(async () => {
   authDir = await mkdtemp(join(tmpdir(), "tachi-mcp-int-auth-"));
   const authPath = join(authDir, "auth.json");
   await writeFile(authPath, JSON.stringify({ anthropic: { type: "api_key", key: "test-key" } }));
-  modelRuntime = await ModelRuntime.create({ authPath });
+  // No models file and no create-time refresh: pi would otherwise read `~/.pi/agent/models.json`
+  // and its store from the operator's home (same isolation as session-tree-projection.test.ts).
+  modelRuntime = await ModelRuntime.create({
+    authPath,
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
   const resolved = modelRuntime.getModel(MODEL.provider, MODEL.id);
   if (resolved == null) throw new Error(`Missing model ${MODEL.provider}/${MODEL.id}`);
   model = resolved;
@@ -302,12 +313,8 @@ interface OpenTestSessionOptions {
 
 const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSession> => {
   const settingsManager = SettingsManager.create(workspaceDir, piDir);
-  const selection = {
-    bare: options.bare,
-    bindBackgroundFactories: options.bindBackgroundFactories,
-    tools: options.tools,
-  };
-  const piBuiltins = selectPiBuiltinExtensions(selection, {
+  // The same two steps AgentManager.open() takes: pi's built-ins first, then the tools option.
+  const piBuiltins = selectPiBuiltinExtensions(options, {
     piDir,
     log: fakeLogger(),
     mcpOptions: { createTransport: options.createTransport, startupWaitMs: 2_000 },
@@ -324,12 +331,7 @@ const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSe
   });
   await loader.reload();
 
-  const defaultToolModifiers =
-    options.tools == null && shouldLoadPiBuiltins(selection)
-      ? resolveDefaultToolModifiers(settingsManager.getSettings().defaultTools)
-      : [];
-  const effectiveTools =
-    options.tools ?? (defaultToolModifiers.length > 0 ? defaultToolModifiers : undefined);
+  const tools = resolveSessionTools(options, settingsManager.getSettings().defaultTools);
 
   const sessionManager =
     options.forkFromFile != null
@@ -340,7 +342,7 @@ const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSe
     cwd: workspaceDir,
     agentDir: piDir,
     model,
-    ...(effectiveTools != null ? { tools: effectiveTools } : {}),
+    ...(tools != null ? { tools } : {}),
     resourceLoader: loader,
     sessionManager,
     settingsManager,
@@ -354,18 +356,15 @@ const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSe
 
 describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
   it("connects direct MCP servers across main, fork, and background sessions with dual direct+codemode reachability and clean shutdown (AC2, AC5, AC9)", async () => {
-    await writeFile(
-      join(piDir, "mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          greeter: {
-            command: "mock-greeter",
-            exposure: "direct",
-            description: "Greeting tools",
-          },
+    await writePiConfig("mcp.json", {
+      mcpServers: {
+        greeter: {
+          command: "mock-greeter",
+          exposure: "direct",
+          description: "Greeting tools",
         },
-      }),
-    );
+      },
+    });
 
     const { factory, handles } = createInMemoryTransportFactory({
       greeter: {
@@ -456,22 +455,19 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
   });
 
   it("exposes codemode/deferred MCP tools in <mcp_servers> ahead of provideContext, supports codemode scripts, and loads via tool_search without removing codemode access (AC6)", async () => {
-    await writeFile(
-      join(piDir, "mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          docs: {
-            command: "mock-docs",
-            description: "Search internal docs",
-          },
-          calendar: {
-            command: "mock-calendar",
-            exposure: "deferred",
-            description: "Read calendar events",
-          },
+    await writePiConfig("mcp.json", {
+      mcpServers: {
+        docs: {
+          command: "mock-docs",
+          description: "Search internal docs",
         },
-      }),
-    );
+        calendar: {
+          command: "mock-calendar",
+          exposure: "deferred",
+          description: "Read calendar events",
+        },
+      },
+    });
 
     const { factory } = createInMemoryTransportFactory({
       docs: {
@@ -574,15 +570,12 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
   });
 
   it("degrades gracefully when one server fails to connect and writes MCP logs to {piDir}/mcp.log (AC3, AC4)", async () => {
-    await writeFile(
-      join(piDir, "mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          broken: { command: "missing-binary", exposure: "direct" },
-          healthy: { command: "mock-healthy", exposure: "direct" },
-        },
-      }),
-    );
+    await writePiConfig("mcp.json", {
+      mcpServers: {
+        broken: { command: "missing-binary", exposure: "direct" },
+        healthy: { command: "mock-healthy", exposure: "direct" },
+      },
+    });
 
     const { factory } = createInMemoryTransportFactory({
       broken: { failStart: true, tools: [] },
@@ -615,14 +608,11 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
   });
 
   it("skips built-ins on built-in-only fork allowlists and loads+filters when an allowlist names MCP tools (AC7)", async () => {
-    await writeFile(
-      join(piDir, "mcp.json"),
-      JSON.stringify({
-        mcpServers: {
-          docs: { command: "mock-docs", exposure: "direct" },
-        },
-      }),
-    );
+    await writePiConfig("mcp.json", {
+      mcpServers: {
+        docs: { command: "mock-docs", exposure: "direct" },
+      },
+    });
 
     const { factory, handles } = createInMemoryTransportFactory({
       docs: {
@@ -669,36 +659,27 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     const { factory } = createInMemoryTransportFactory({});
 
     // 1. -builtin:codemode removes codemode from registered AND active tools.
-    await writeFile(
-      join(piDir, "settings.json"),
-      JSON.stringify({ extensions: ["-builtin:codemode"] }),
-    );
+    await writePiConfig("settings.json", { extensions: ["-builtin:codemode"] });
     const s1 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
     expect(s1.getAllTools().map((t) => t.name)).not.toContain("codemode");
     expect(s1.getActiveToolNames()).not.toContain("codemode");
     expect(s1.getActiveToolNames()).toContain("tool_search");
 
     // 2. defaultTools: ["-tool_search"] keeps tool_search registered but inactive.
-    await writeFile(
-      join(piDir, "settings.json"),
-      JSON.stringify({ defaultTools: ["-tool_search"] }),
-    );
+    await writePiConfig("settings.json", { defaultTools: ["-tool_search"] });
     const s2 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
     expect(s2.getAllTools().map((t) => t.name)).toContain("tool_search");
     expect(s2.getActiveToolNames()).not.toContain("tool_search");
     expect(s2.getActiveToolNames()).toContain("codemode");
 
     // 3. Explicit plain defaultTools: ["read", "bash"] disables auto-activation of codemode & tool_search.
-    await writeFile(
-      join(piDir, "settings.json"),
-      JSON.stringify({ defaultTools: ["read", "bash"] }),
-    );
+    await writePiConfig("settings.json", { defaultTools: ["read", "bash"] });
     const s3 = await openTestSession({ createTransport: factory, requests: [], turns: [] });
     expect(s3.getActiveToolNames()).not.toContain("codemode");
     expect(s3.getActiveToolNames()).not.toContain("tool_search");
 
     // 4. Third-party extension registering /mcp replaces builtin:mcp without conflict.
-    await writeFile(join(piDir, "settings.json"), JSON.stringify({}));
+    await writePiConfig("settings.json", {});
     const customMcpReplacement: ExtensionFactory = (pi) => {
       pi.registerCommand("mcp", {
         description: "Third-party MCP manager",
@@ -708,10 +689,7 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     const { factory: spyFactory, handles: spyHandles } = createInMemoryTransportFactory({
       ignored: { tools: [] },
     });
-    await writeFile(
-      join(piDir, "mcp.json"),
-      JSON.stringify({ mcpServers: { ignored: { command: "mock" } } }),
-    );
+    await writePiConfig("mcp.json", { mcpServers: { ignored: { command: "mock" } } });
     const s4 = await openTestSession({
       createTransport: spyFactory,
       extraFactories: [customMcpReplacement],
@@ -720,5 +698,22 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     });
     await s4.prompt("check replacement");
     expect(spyHandles).toHaveLength(0);
+  });
+
+  it("registers exactly PI_NON_MCP_BUILTIN_TOOLS as pi's base tools (pins the mirror for pi upgrades)", async () => {
+    // No built-ins and no allowlist: a bare session registers every base tool pi ships. A pi
+    // upgrade that adds or renames one fails here instead of silently changing which allowlists
+    // canToolsAllowlistReachBuiltins treats as built-in-only.
+    const { factory } = createInMemoryTransportFactory({});
+    const session = await openTestSession({
+      bare: true,
+      createTransport: factory,
+      requests: [],
+      turns: [],
+    });
+
+    expect(new Set(session.getAllTools().map((tool) => tool.name))).toEqual(
+      PI_NON_MCP_BUILTIN_TOOLS,
+    );
   });
 });

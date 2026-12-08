@@ -4,7 +4,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 import { streamPrompt } from "./agent/adapter.ts";
 import { collapseLiveTopicBranch } from "./agent/branch-collapse.ts";
-import { disposeSession } from "./agent/dispose.ts";
+import { disposeSession, disposeSessionQuietly } from "./agent/dispose.ts";
 import type { AgentManager } from "./agent/manager.ts";
 import { branchEntriesSinceBase, sessionCreatedAt } from "./agent/session-tree.ts";
 import { SideRunner } from "./agent/side-run.ts";
@@ -546,11 +546,11 @@ export class Coordinator {
       // resources such as stdio MCP server child processes do not leak across exit or in-place execve
       // restarts (`restart_self` / `upgrade_self`).
       if (this.active != null) {
-        try {
-          await disposeSession(this.active.session);
-        } catch (error) {
-          this.log.warn({ err: error }, "failed to dispose active trunk session on shutdown");
-        }
+        await disposeSessionQuietly(
+          this.active.session,
+          this.log,
+          "failed to dispose active trunk session on shutdown",
+        );
       }
 
       if (announceShutdown) {

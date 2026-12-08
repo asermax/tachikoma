@@ -1,11 +1,17 @@
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
+
+import type { Logger } from "../log.ts";
 
 /**
- * Minimal session shape needed for clean teardown — structural so test fakes that omit
- * `extensionRunner` work without casts (DES-002).
+ * Minimal session shape needed for clean teardown — structural, so test fakes work without casts
+ * (DES-002): a `dispose`, plus a shutdown-emitting runner when the fake models one.
  */
-export type DisposableSession = Pick<AgentSession, "dispose"> &
-  Partial<Pick<AgentSession, "extensionRunner">>;
+export type DisposableSession = Pick<AgentSession, "dispose"> & {
+  extensionRunner?: {
+    hasHandlers(eventType: string): boolean;
+    emit(event: SessionShutdownEvent): Promise<unknown>;
+  };
+};
 
 /**
  * Tear down a pi `AgentSession` cleanly: emit `session_shutdown` (when any extension handles it)
@@ -23,4 +29,23 @@ export const disposeSession = async (session: DisposableSession): Promise<void> 
   } finally {
     session.dispose();
   }
+};
+
+/**
+ * {@link disposeSession} for teardown that must not decide the caller's outcome (a `finally` after
+ * a run, process shutdown): a rejection is logged as a warning instead of propagating. Never
+ * throws — see DES-004 for the `err` key.
+ *
+ * @param context Additional log fields identifying the session being torn down.
+ * @param message Warning message.
+ */
+export const disposeSessionQuietly = async (
+  session: DisposableSession,
+  log: Logger,
+  message: string,
+  context: Record<string, unknown> = {},
+): Promise<void> => {
+  await disposeSession(session).catch((err) => {
+    log.warn({ err, ...context }, message);
+  });
 };

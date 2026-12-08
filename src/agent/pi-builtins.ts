@@ -15,9 +15,10 @@ import { loadWorkspaceMcpConfig } from "./mcp-config.ts";
  * root-exported from `@earendil-works/pi-coding-agent`). Used by
  * {@link canToolsAllowlistReachBuiltins} to recognize explicit file/shell-only allowlists (e.g.
  * `FILE_EDIT_TOOLS` on nightly extraction forks) that can never invoke `codemode`, `tool_search`,
- * or any MCP tool. Re-verify on every pi SDK upgrade (see `docs/reference/pi-sdk-notes.md`).
+ * or any MCP tool. Exported for the offline suite, which fails once pi's registered base tools
+ * stop matching (see `docs/reference/pi-sdk-notes.md`).
  */
-const PI_NON_MCP_BUILTIN_TOOLS = new Set([
+export const PI_NON_MCP_BUILTIN_TOOLS = new Set([
   "read",
   "bash",
   "powershell",
@@ -43,11 +44,9 @@ const DEFAULT_BUILTIN_TOOLS = ["codemode", "tool_search"] as const;
  * custom tool names). Returns `false` for `[]` or built-in-only allowlists like `FILE_EDIT_TOOLS`,
  * preventing nightly per-branch extraction forks from spawning unused MCP server subprocesses.
  */
-export const canToolsAllowlistReachBuiltins = (tools: readonly string[] | undefined): boolean => {
-  if (tools == null) return true;
-  if (tools.length === 0) return false;
-  return tools.some((entry) => isToolModifier(entry) || !PI_NON_MCP_BUILTIN_TOOLS.has(entry));
-};
+export const canToolsAllowlistReachBuiltins = (tools: readonly string[] | undefined): boolean =>
+  tools == null ||
+  tools.some((entry) => isToolModifier(entry) || !PI_NON_MCP_BUILTIN_TOOLS.has(entry));
 
 /**
  * Compute `+codemode` / `+tool_search` modifiers to pass as `createAgentSession`'s `tools` option
@@ -74,21 +73,16 @@ export const resolveDefaultToolModifiers = (configuredDefaultTools: unknown): st
   const isModifierOnly = entries.length > 0 && entries.every(isToolModifier);
   if (!isModifierOnly) return [];
 
-  const isExcluded = (name: string): boolean => {
-    let excluded = false;
-    for (const entry of entries) {
-      if (entry === `-${name}`) excluded = true;
-      else if (entry === `+${name}`) excluded = false;
-    }
-    return excluded;
-  };
+  // The last `+name` / `-name` entry for a tool wins, as in pi's `applyToolModifiers`.
+  const isExcluded = (name: string): boolean =>
+    entries.findLast((entry) => entry === `+${name}` || entry === `-${name}`) === `-${name}`;
   return DEFAULT_BUILTIN_TOOLS.filter((name) => !isExcluded(name)).map((name) => `+${name}`);
 };
 
 export interface PiBuiltinSelectionOptions {
   bare?: boolean;
   bindBackgroundFactories?: boolean;
-  tools?: readonly string[];
+  tools?: string[];
 }
 
 export interface PiBuiltinDeps {
@@ -111,6 +105,24 @@ export interface PiBuiltinDeps {
 export const shouldLoadPiBuiltins = (options: PiBuiltinSelectionOptions): boolean =>
   options.bindBackgroundFactories === true ||
   (options.bare !== true && canToolsAllowlistReachBuiltins(options.tools));
+
+/**
+ * `createAgentSession`'s `tools` option for a session: its explicit allowlist when given, else the
+ * `+codemode` / `+tool_search` default modifiers when pi built-ins load, else `undefined` (pi's
+ * own `defaultTools` applies). Modifiers keep `allowedToolNames` unset, so operator
+ * `settings.json` overrides (`defaultTools` exclusions or plain replacements) win.
+ * `configuredDefaultTools` is `settings.json`'s `defaultTools`.
+ */
+export const resolveSessionTools = (
+  options: PiBuiltinSelectionOptions,
+  configuredDefaultTools: unknown,
+): string[] | undefined => {
+  if (options.tools != null) return options.tools;
+  const modifiers = shouldLoadPiBuiltins(options)
+    ? resolveDefaultToolModifiers(configuredDefaultTools)
+    : [];
+  return modifiers.length > 0 ? modifiers : undefined;
+};
 
 /**
  * Build pi's SDK-exported built-in extensions (`codemode`, `tool-search`, `mcp`) using pi's own

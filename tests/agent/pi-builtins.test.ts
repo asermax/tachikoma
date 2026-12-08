@@ -1,8 +1,10 @@
+import type { ExtensionFactory, InlineExtension } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 
 import {
   canToolsAllowlistReachBuiltins,
   resolveDefaultToolModifiers,
+  resolveSessionTools,
   selectPiBuiltinExtensions,
   shouldLoadPiBuiltins,
 } from "../../src/agent/pi-builtins.ts";
@@ -64,8 +66,39 @@ describe("resolveDefaultToolModifiers (AC8)", () => {
   });
 });
 
+describe("resolveSessionTools", () => {
+  it("returns an explicit allowlist unchanged, whatever else is configured", () => {
+    expect(resolveSessionTools({ tools: ["read", "edit"] }, ["-codemode"])).toEqual([
+      "read",
+      "edit",
+    ]);
+    expect(resolveSessionTools({ tools: [] }, undefined)).toEqual([]);
+    expect(resolveSessionTools({ tools: ["+grep"] }, undefined)).toEqual(["+grep"]);
+  });
+
+  it("activates the default built-in tools where pi built-ins load and defaultTools allows", () => {
+    expect(resolveSessionTools({}, undefined)).toEqual(["+codemode", "+tool_search"]);
+    expect(resolveSessionTools({ bare: true, bindBackgroundFactories: true }, undefined)).toEqual([
+      "+codemode",
+      "+tool_search",
+    ]);
+    expect(resolveSessionTools({}, ["-codemode"])).toEqual(["+tool_search"]);
+  });
+
+  it("leaves the selection to pi where no built-in loads or defaultTools replaces it", () => {
+    expect(resolveSessionTools({ bare: true }, undefined)).toBeUndefined();
+    expect(resolveSessionTools({}, ["read", "bash"])).toBeUndefined();
+    expect(resolveSessionTools({}, ["-codemode", "-tool_search"])).toBeUndefined();
+  });
+});
+
 describe("shouldLoadPiBuiltins & selectPiBuiltinExtensions (AC2, AC7)", () => {
   const deps = { piDir: "/ws/.tachikoma/pi", log: fakeLogger() };
+  /** The built-in descriptors among an `InlineExtension` list; inline factories are dropped. */
+  const descriptors = (selected: InlineExtension[]) =>
+    selected.filter(
+      (ext): ext is Exclude<InlineExtension, ExtensionFactory> => typeof ext !== "function",
+    );
 
   it("loads codemode, tool-search, and mcp as replaceable builtins for main, unrestricted forks, and background sessions", () => {
     for (const options of [
@@ -76,19 +109,11 @@ describe("shouldLoadPiBuiltins & selectPiBuiltinExtensions (AC2, AC7)", () => {
       { bindBackgroundFactories: true },
     ]) {
       expect(shouldLoadPiBuiltins(options)).toBe(true);
-      const selected = selectPiBuiltinExtensions(options, deps);
-      expect(selected).toHaveLength(3);
-      expect(selected.map((ext) => (typeof ext === "function" ? null : ext.name))).toEqual([
-        "codemode",
-        "tool-search",
-        "mcp",
-      ]);
-      for (const ext of selected) {
-        expect(typeof ext).toBe("object");
-        if (typeof ext !== "function") {
-          expect(ext.builtin).toBe(true);
-          expect(ext.replaceable).toBe(true);
-        }
+      const builtins = descriptors(selectPiBuiltinExtensions(options, deps));
+      expect(builtins.map((ext) => ext.name)).toEqual(["codemode", "tool-search", "mcp"]);
+      for (const ext of builtins) {
+        expect(ext.builtin).toBe(true);
+        expect(ext.replaceable).toBe(true);
       }
     }
   });

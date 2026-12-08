@@ -1,7 +1,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { disposeSession } from "../../agent/dispose.ts";
+import { disposeSession, disposeSessionQuietly } from "../../agent/dispose.ts";
 import { FILE_READ_TOOLS } from "../../agent/file-tools.ts";
 import { buildBackgroundSystemPrompt } from "../../agent/prompts.ts";
 import { lastAssistantText, type SideRunner } from "../../agent/side-run.ts";
@@ -490,11 +490,8 @@ export const executeBackgroundInstance = async (
     // Guarantees the live session handle never leaks — the complete path nulls it after disposing.
     signal?.removeEventListener("abort", onAbort);
     if (session != null) {
-      await disposeSession(session).catch((disposeError) => {
-        log.warn(
-          { instanceId: instance.id, err: disposeError },
-          "failed to dispose background task session",
-        );
+      await disposeSessionQuietly(session, log, "failed to dispose background task session", {
+        instanceId: instance.id,
       });
     }
   }

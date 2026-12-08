@@ -17,14 +17,10 @@ import type { AgentExtensionFactory } from "../extensions/api.ts";
 import type { Logger } from "../log.ts";
 import { localIsoDate } from "../util/dates.ts";
 import type { Workspace } from "../workspace.ts";
-import { disposeSession } from "./dispose.ts";
+import { disposeSession, disposeSessionQuietly } from "./dispose.ts";
 import { forceLoadSkillsFactory } from "./force-load-skills.ts";
 import { type ModelTier, ModelTiers } from "./models.ts";
-import {
-  resolveDefaultToolModifiers,
-  selectPiBuiltinExtensions,
-  shouldLoadPiBuiltins,
-} from "./pi-builtins.ts";
+import { resolveSessionTools, selectPiBuiltinExtensions } from "./pi-builtins.ts";
 import { buildMainSystemPrompt } from "./prompts.ts";
 import { lastAssistantText } from "./side-run.ts";
 
@@ -270,12 +266,7 @@ export class AgentManager {
       options.systemPrompt ??
       (!bare ? buildMainSystemPrompt({ workspaceRoot: workspace.root, dateHeader }) : undefined);
 
-    const builtinSelection = {
-      bare,
-      bindBackgroundFactories: options.bindBackgroundFactories,
-      tools: options.tools,
-    };
-    const piBuiltins = selectPiBuiltinExtensions(builtinSelection, {
+    const piBuiltins = selectPiBuiltinExtensions(options, {
       piDir: workspace.piDir,
       log: this.log,
     });
@@ -306,15 +297,7 @@ export class AgentManager {
     });
     await loader.reload();
 
-    // Activate `codemode` and `tool_search` by default on sessions that load pi built-ins without
-    // an explicit `options.tools`, using `+name` modifiers so `allowedToolNames` stays unset and
-    // operator `settings.json` overrides (`defaultTools` exclusions or plain replacements) win.
-    const defaultToolModifiers =
-      options.tools == null && shouldLoadPiBuiltins(builtinSelection)
-        ? resolveDefaultToolModifiers(this.settingsManager.getSettings?.().defaultTools)
-        : [];
-    const effectiveTools =
-      options.tools ?? (defaultToolModifiers.length > 0 ? defaultToolModifiers : undefined);
+    const tools = resolveSessionTools(options, this.settingsManager.getSettings().defaultTools);
 
     const sessionManager =
       options.inMemory === true
@@ -342,7 +325,7 @@ export class AgentManager {
       agentDir: workspace.piDir,
       ...(configured != null ? { model: configured.model } : {}),
       ...(configured?.thinkingLevel != null ? { thinkingLevel: configured.thinkingLevel } : {}),
-      ...(effectiveTools != null ? { tools: effectiveTools } : {}),
+      ...(tools != null ? { tools } : {}),
       ...(options.customTools != null ? { customTools: options.customTools } : {}),
       resourceLoader: loader,
       sessionManager,
@@ -412,12 +395,12 @@ export class AgentManager {
 
         throw error;
       } finally {
-        await disposeSession(session).catch((disposeError) => {
-          this.log.warn(
-            { err: disposeError, sourceSessionFile },
-            "failed to dispose fork-and-continue session",
-          );
-        });
+        await disposeSessionQuietly(
+          session,
+          this.log,
+          "failed to dispose fork-and-continue session",
+          { sourceSessionFile },
+        );
       }
 
       this.log.debug(

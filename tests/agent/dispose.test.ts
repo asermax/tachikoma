@@ -1,25 +1,27 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { type DisposableSession, disposeSession } from "../../src/agent/dispose.ts";
+import {
+  type DisposableSession,
+  disposeSession,
+  disposeSessionQuietly,
+} from "../../src/agent/dispose.ts";
+import { fakeLogger } from "../git/helpers.ts";
 
 describe("disposeSession", () => {
   it("awaits session_shutdown before calling session.dispose() (AC9)", async () => {
     const order: string[] = [];
-    const emit = vi.fn(async (event: { type: string; reason?: string }) => {
-      await Promise.resolve();
-      order.push(`${event.type}:${event.reason}`);
-    });
-    const dispose = vi.fn(() => {
-      order.push("dispose");
-    });
-
-    const session = {
-      dispose,
+    const session: DisposableSession = {
+      dispose: vi.fn(() => {
+        order.push("dispose");
+      }),
       extensionRunner: {
-        hasHandlers: (type: string) => type === "session_shutdown",
-        emit,
+        hasHandlers: () => true,
+        emit: vi.fn(async (event) => {
+          await Promise.resolve();
+          order.push(`${event.type}:${event.reason}`);
+        }),
       },
-    } as unknown as DisposableSession;
+    };
 
     await disposeSession(session);
 
@@ -30,15 +32,7 @@ describe("disposeSession", () => {
     const emit = vi.fn();
     const dispose = vi.fn();
 
-    const session = {
-      dispose,
-      extensionRunner: {
-        hasHandlers: () => false,
-        emit,
-      },
-    } as unknown as DisposableSession;
-
-    await disposeSession(session);
+    await disposeSession({ dispose, extensionRunner: { hasHandlers: () => false, emit } });
 
     expect(emit).not.toHaveBeenCalled();
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -46,13 +40,13 @@ describe("disposeSession", () => {
 
   it("still calls session.dispose() when a session_shutdown handler throws", async () => {
     const dispose = vi.fn();
-    const session = {
+    const session: DisposableSession = {
       dispose,
       extensionRunner: {
         hasHandlers: () => true,
         emit: vi.fn().mockRejectedValue(new Error("shutdown failed")),
       },
-    } as unknown as DisposableSession;
+    };
 
     await expect(disposeSession(session)).rejects.toThrow("shutdown failed");
     expect(dispose).toHaveBeenCalledTimes(1);
@@ -62,5 +56,38 @@ describe("disposeSession", () => {
     const dispose = vi.fn();
     await disposeSession({ dispose });
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("disposeSessionQuietly", () => {
+  const failingSession = (): DisposableSession => ({
+    dispose: vi.fn(),
+    extensionRunner: {
+      hasHandlers: () => true,
+      emit: vi.fn().mockRejectedValue(new Error("shutdown failed")),
+    },
+  });
+
+  it("logs a failed teardown with its context instead of rejecting", async () => {
+    const log = fakeLogger();
+    const session = failingSession();
+
+    await expect(
+      disposeSessionQuietly(session, log, "failed to dispose run session", { tier: "main" }),
+    ).resolves.toBeUndefined();
+
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith(
+      { err: new Error("shutdown failed"), tier: "main" },
+      "failed to dispose run session",
+    );
+  });
+
+  it("stays silent when teardown succeeds", async () => {
+    const log = fakeLogger();
+
+    await disposeSessionQuietly({ dispose: vi.fn() }, log, "failed to dispose run session");
+
+    expect(log.warn).not.toHaveBeenCalled();
   });
 });

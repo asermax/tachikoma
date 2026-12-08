@@ -670,34 +670,27 @@ describe("AgentManager.open", () => {
       makeLog(),
     );
 
+    /** The pi built-ins lead an `open()`'s factory list whenever they were selected. */
+    const piBuiltinNames = (open: number) => {
+      const factories = capturedLoaderOptions[open]?.extensionFactories as Array<{
+        name: string;
+      }>;
+      return factories.slice(0, 3).map((entry) => entry.name);
+    };
+    const expected = ["codemode", "tool-search", "mcp"];
+
     await manager.open();
-    const mainFactories = capturedLoaderOptions[0]?.extensionFactories as Array<
-      Record<string, unknown>
-    >;
-    expect(mainFactories.slice(0, 3).map((entry) => entry.name)).toEqual([
-      "codemode",
-      "tool-search",
-      "mcp",
-    ]);
+    expect(piBuiltinNames(0)).toEqual(expected);
     expect(capturedLoaderOptions[0]?.settingsManager).toBe(manager.settingsManager);
 
     await manager.open({ tools: ["read", "edit", "write"] });
-    const fileOnlyFactories = capturedLoaderOptions[1]?.extensionFactories as unknown[];
-    expect(fileOnlyFactories).toHaveLength(1);
+    expect(capturedLoaderOptions[1]?.extensionFactories).toHaveLength(1);
 
     await manager.open({ bare: true });
-    const bareFactories = capturedLoaderOptions[2]?.extensionFactories as unknown[];
-    expect(bareFactories).toEqual([]);
+    expect(capturedLoaderOptions[2]?.extensionFactories).toEqual([]);
 
     await manager.open({ bare: true, bindBackgroundFactories: true });
-    const bgFactories = capturedLoaderOptions[3]?.extensionFactories as Array<
-      Record<string, unknown>
-    >;
-    expect(bgFactories.slice(0, 3).map((entry) => entry.name)).toEqual([
-      "codemode",
-      "tool-search",
-      "mcp",
-    ]);
+    expect(piBuiltinNames(3)).toEqual(expected);
   });
 
   it("logs extension runtime errors via bindExtensions onError", async () => {
