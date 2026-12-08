@@ -102,26 +102,6 @@ describe("summarizeToolActivities", () => {
     expect(summarizeToolActivities([{ toolName: "read", args: { path: "/a/b/file.ts" } }])).toBe(
       "Reading `file.ts`",
     );
-    expect(summarizeToolActivities([{ toolName: "codemode", args: { code: "return 1" } }])).toBe(
-      "Running a script",
-    );
-    expect(
-      summarizeToolActivities([{ toolName: "tool_search", args: { query: "calendar" } }]),
-    ).toBe("Searching tools for `calendar`");
-    expect(
-      summarizeToolActivities([
-        { toolName: "codemode", args: {} },
-        { toolName: "codemode", args: {} },
-        { toolName: "codemode", args: {} },
-      ]),
-    ).toBe("Running 3 scripts");
-    expect(
-      summarizeToolActivities([
-        { toolName: "tool_search", args: {} },
-        { toolName: "tool_search", args: {} },
-        { toolName: "tool_search", args: {} },
-      ]),
-    ).toBe("Running 3 tool searches");
   });
 
   it("falls back to generic phrasings when known-tool args are missing", () => {
@@ -136,12 +116,19 @@ describe("summarizeToolActivities", () => {
     expect(summarizeToolActivities([{ toolName: "delegate_to_agent", args: {} }])).toBe(
       "Delegating to an agent",
     );
+    expect(summarizeToolActivities([{ toolName: "codemode", args: {} }])).toBe("Running a script");
+    expect(summarizeToolActivities([{ toolName: "tool_search", args: {} }])).toBe(
+      "Searching tools",
+    );
   });
 
   it("renders the argument-aware summaries for known tools", () => {
     expect(summarizeToolActivities([{ toolName: "grep", args: { pattern: "TODO" } }])).toBe(
       "Searching for `TODO`",
     );
+    expect(
+      summarizeToolActivities([{ toolName: "tool_search", args: { query: "calendar" } }]),
+    ).toBe("Searching tools for `calendar`");
     expect(summarizeToolActivities([{ toolName: "find", args: { pattern: "**/*.ts" } }])).toBe(
       "Finding `**/*.ts`",
     );
@@ -274,6 +261,8 @@ describe("summarizeToolActivities", () => {
     expect(summarizeToolActivities(triple("write"))).toBe("Writing 3 files");
     expect(summarizeToolActivities(triple("ls"))).toBe("Listing 3 directories");
     expect(summarizeToolActivities(triple("delegate_to_agent"))).toBe("Delegating to 3 agents");
+    expect(summarizeToolActivities(triple("codemode"))).toBe("Running 3 scripts");
+    expect(summarizeToolActivities(triple("tool_search"))).toBe("Running 3 tool searches");
   });
 
   it("aggregates an unknown tool used more than twice with a count phrase", () => {
