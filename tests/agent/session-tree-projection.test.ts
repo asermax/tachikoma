@@ -57,7 +57,7 @@ import { fakeLogger } from "../git/helpers.ts";
 const TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const LATE_TOOL = "late_tool";
 /** A model from pi's built-in catalog. The version is pinned, so the entry is stable. */
-const MODEL = { provider: "anthropic", id: "claude-sonnet-4-5" } as const;
+const MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
 const DAY = "2026-11-27";
 /**
  * How the request gets its system prompt. Tachikoma's main session forces one through

@@ -23,9 +23,9 @@
   },
   "homepage": "https://github.com/asermax/tachikoma/tree/pi",
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.6.0",
-    "@earendil-works/pi-ai": "1.6.0",
-    "@earendil-works/pi-coding-agent": "1.6.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@grammyjs/auto-retry": "2.0.2",
     "better-sqlite3": "13.2.0",
     "croner": "^11.0.1",
