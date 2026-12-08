@@ -27,3 +27,29 @@ an `enabled = false` switch. When a capability seems missing or mis-tuned, check
 own guidance (its usage section's reference names the knobs that matter) and this file before
 concluding it doesn't exist — and mention the option to the person rather than working around
 it.
+
+## Pi configuration and MCP servers
+
+Pi-level state and configuration live under `{workspace}/.tachikoma/pi/` (isolated from the
+operator's personal `~/.pi/agent/`, except machine-level credential sharing for
+`~/.pi/agent/auth.json` and `~/.pi/agent/mcp-auth.json`):
+
+- **`{workspace}/.tachikoma/pi/settings.json`** (and `{workspace}/.pi/settings.json`) — pi
+  settings: default model/thinking, compaction, retries, `packages`, `defaultTools`, and built-in
+  extension opt-outs (`"extensions": ["-builtin:mcp"]`, `"-builtin:codemode"`,
+  `"-builtin:tool-search"`).
+- **`{workspace}/.tachikoma/pi/models.json`** — custom provider/model entries.
+- **`{workspace}/.tachikoma/pi/mcp.json`** (agent-dir, recommended for credentials) and
+  **`{workspace}/.pi/mcp.json`** (project-level overrides) — MCP server definitions under
+  `"mcpServers"`, supporting stdio (`command`, `args`, `env`, `cwd`) and streamable HTTP (`url`,
+  `headers`, `oauth`, `auth`; legacy `sse` is unsupported). Add
+  `"$schema": "https://pi.dev/schemas/mcp.schema.json"` for validation.
+  - Default `"exposure"` (`"codemode"`) and `"deferred"` make server tools reachable both from
+    `codemode` scripts and on demand via `tool_search` (which loads matches into directly callable
+    tools without removing them from `codemode`).
+  - `"exposure": "direct"` declares tools immediately **and** keeps them callable from `codemode`
+    scripts; `"hidden"` suppresses them; `"toolExposure"` overrides individual tools or globs.
+  - OAuth remote servers sign in with `pi mcp login <server>` (`~/.pi/agent/mcp-auth.json`).
+  - Server log notifications write to `{workspace}/.tachikoma/pi/mcp.log`.
+  - Changes to `{workspace}/.tachikoma/pi/mcp.json`, `{workspace}/.pi/mcp.json`, or pi settings
+    take effect on the next session open / restart.

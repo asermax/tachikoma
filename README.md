@@ -32,7 +32,43 @@ On first run a commented config file is generated at `~/.config/tachikoma/config
 
 ## Configuration
 
-TOML at `~/.config/tachikoma/config.toml`. Core sections: `[workspace]`, `[agent]` (optional per-role models as `provider/model-id[:thinkingLevel]` — anything unset defers to pi), `[logging]`, `[channels]`, `[sessions]`, `[scheduler]`. pi-level knobs (default model, thinking budgets, compaction, retry, custom providers) live in pi's own `settings.json`/`models.json` under `{workspace}/.tachikoma/pi/`. Each extension reads its own `[extensions.<name>]` section — see the generated file and the feature specs in `docs/feature-specs/`.
+TOML at `~/.config/tachikoma/config.toml`. Core sections: `[workspace]`, `[agent]` (optional per-role models as `provider/model-id[:thinkingLevel]` — anything unset defers to pi), `[logging]`, `[channels]`, `[sessions]`, `[scheduler]`. pi-level knobs (default model, thinking budgets, compaction, retry, custom providers, MCP servers) live in pi's own `settings.json`, `models.json`, and `mcp.json` under `{workspace}/.tachikoma/pi/`. Each extension reads its own `[extensions.<name>]` section — see the generated file and the feature specs in `docs/feature-specs/`.
+
+### MCP servers and pi built-in extensions
+
+Tachikoma loads pi's SDK-exported built-in extensions (`codemode`, `tool-search`, and `mcp`) for the main session, reachable forks, and background task sessions, with both `codemode` (`mode: "on"`) and `tool_search` active by default.
+
+Configure MCP servers in either of two workspace-local files (Tachikoma never reads `~/.pi/agent/mcp.json`):
+
+- **`{workspace}/.tachikoma/pi/mcp.json`** — agent-dir MCP config (recommended for personal servers and credentials).
+- **`{workspace}/.pi/mcp.json`** — project-level MCP config (overrides same-named entries from the agent-dir file; an entry with only `enabled`, `exposure`, and/or `toolExposure` overrides just those fields).
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "description": "Read and search files outside the workspace"
+    },
+    "docs": {
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" },
+      "exposure": "direct",
+      "description": "Search and read product documentation"
+    }
+  }
+}
+```
+
+- **Transports**: stdio (`command`, `args`, `env`, `cwd`) and streamable HTTP (`url`, `headers`, `oauth`, `auth`). Legacy `sse` is unsupported. Environment variables (`${NAME}`) and command substitutions (`!cmd`) work in `env` and `headers`.
+- **Tool exposure (`exposure` / `toolExposure`)**:
+  - `"codemode"` (default) and `"deferred"` keep MCP tools out of upfront declarations while making them reachable both from `codemode` scripts and on demand via `tool_search` (which loads matches as directly callable tools without removing them from `codemode`).
+  - `"direct"` declares tools immediately to the model **and** keeps them callable from `codemode` scripts.
+  - `"hidden"` suppresses tools.
+- **OAuth & logs**: For remote servers that require OAuth, run `pi mcp login <server>` once (credentials are read from `~/.pi/agent/mcp-auth.json`, matching machine-level login sharing). MCP server log notifications write to `{workspace}/.tachikoma/pi/mcp.log`.
+- **Opting out**: Disable any pi built-in extension in `{workspace}/.tachikoma/pi/settings.json` with `"extensions": ["-builtin:mcp"]` (or `-builtin:codemode`, `-builtin:tool-search`), or exclude tools via `"defaultTools": ["-codemode"]` / `["-tool_search"]`. Third-party pi extensions claiming `/mcp`, `codemode`, or `tool_search` replace the built-in automatically.
 
 ## Development
 
