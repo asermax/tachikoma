@@ -1,0 +1,66 @@
+# ADR-017: Adopt pi's SDK-exported built-in extensions
+
+**Status**: Accepted
+**Date**: 2026-12-08
+
+## Context
+
+pi ships built-in extensions for MCP servers (`mcp`), sandboxed JavaScript tool orchestration (`codemode`), and BM25 deferred tool loading (`tool-search`). Its CLI loads them automatically, but embedded SDK sessions (`createAgentSession` + `DefaultResourceLoader`) load only the extension factories the host supplies.
+
+Tachikoma needs external MCP servers declared in `mcp.json`, sandboxed code mode scripts, and deferred tool discovery to work consistently across interactive conversations, forks, and autonomous background tasks — without breaking Tachikoma's workspace isolation (`{workspace}/.tachikoma/pi`), daily-trunk session lifecycle ([ADR-014](ADR-014-session-source-of-truth.md)), subagent isolation ([ADR-015](ADR-015-subagent-extension-tool-grants.md)), or third-party pi package compatibility.
+
+## Decision
+
+Load all SDK-exported pi built-in extensions (`codemode`, `tool-search`, `mcp`) through a centralized policy in `src/agent/pi-builtins.ts` rather than handling individual capabilities as one-off hooks.
+
+- **Descriptor shape and ordering**: Supply each built-in to `DefaultResourceLoader` using pi's CLI `InlineExtension` descriptor (`{ name, factory, replaceable: true, builtin: true }`) ahead of Tachikoma's inline factories (`selectExtensionFactories`). `builtin: true` registers them as `builtin:<name>` (honoring `-builtin:<name>` opt-outs in `settings.json`) and runs `builtin:mcp`'s `before_agent_start` ahead of Tachikoma's `provideContext` appends so `<mcp_servers>` reaches the model alongside SOUL/USER context. `replaceable: true` lets a third-party pi extension registering `/mcp`, `codemode`, or `tool_search` replace the built-in without conflict. CLI-only unexported built-ins (`llama.cpp`) are omitted.
+- **Session-scope matrix**: Load pi built-ins when `bindBackgroundFactories: true` is set, or when the session is not `bare` and its `tools` allowlist is omitted, uses `+`/`-` modifiers, or includes any name outside pi's 8 non-MCP built-in tools (`read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls`). Omit pi built-ins for built-in-only forks (such as `FILE_EDIT_TOOLS` extraction forks), `bare` sessions without `bindBackgroundFactories` (`shadowFork`, plain headless side runs), and `bindSubagentFactories` delegated subagents ([ADR-015](ADR-015-subagent-extension-tool-grants.md)).
+- **Default activation and dual reachability**: On sessions loading pi built-ins without an explicit `options.tools`, pass `+codemode` and `+tool_search` tool modifiers (respecting `settings.json` `defaultTools` exclusions and plain replacements, and tolerating malformed `defaultTools` values). Leave `codemode.mode` on pi's `"on"` default and preserve stock pi `exposure` semantics: `"codemode"` (default) and `"deferred"` MCP tools are reachable both from `codemode` scripts and on demand via `tool_search` (loading via `tool_search` keeps them callable from `codemode`), while `"direct"` MCP tools are both declared upfront and callable from `codemode`.
+- **Workspace-isolated MCP configuration and logs**: Pass `McpExtensionOptions.loadConfig` (`src/agent/mcp-config.ts`) and `logPath: join(workspace.piDir, "mcp.log")` so servers load from `{workspace}/.tachikoma/pi/mcp.json` (global) and, when `ctx.isProjectTrusted()` holds, `{workspace}/.pi/mcp.json` (project overrides), never `~/.pi/agent/mcp.json`. Leave OAuth `credentials` on pi's default (`~/.pi/agent/mcp-auth.json`), matching Tachikoma's machine-level credential sharing for `auth.json`.
+- **Clean session shutdown**: Stay on `AgentManager` rather than migrating to `AgentSessionRuntime` ([ADR-014](ADR-014-session-source-of-truth.md)), and route every clean session disposal through `disposeSession(session)` (`src/agent/dispose.ts`), which awaits `session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" })` before calling `session.dispose()` in `finally` — including coordinator process shutdown/restart teardown (leaving the persisted trunk pointer open with no close pipeline). Process teardown additionally awaits `modelRuntime.settleCredentialWrites()`.
+
+First-party Tachikoma tools continue registering directly via `pi.registerTool()` per [DES-001](../design/DES-001-unified-extension-api.md).
+
+## Consequences
+
+### Positive
+
+- External MCP servers, `codemode`, and `tool_search` work across main, reachable fork, and background task sessions with stock pi semantics and dual deferred + code-mode reachability.
+- Operators configure MCP servers in workspace-local `mcp.json` without colliding with personal `~/.pi/agent/mcp.json`, and can opt out of individual built-ins via standard pi `settings.json`.
+- Third-party pi extensions that register `/mcp`, `codemode`, or `tool_search` replace the built-ins cleanly rather than colliding.
+- `disposeSession` closes stdio MCP child processes and HTTP streams cleanly on fork end, background task end, trunk close, process exit, and in-place `process.execve` restarts.
+
+### Negative
+
+- Background task sessions connect configured MCP servers per session (bounded by task concurrency and async connection for non-`direct` servers).
+- `loadMcpConfig` and `allToolNames` are not root-exported by `@earendil-works/pi-coding-agent` (`package.json` `exports` blocks deep imports), so `src/agent/mcp-config.ts` and `PI_NON_MCP_BUILTIN_TOOLS` mirror them and must be re-verified on every pi SDK upgrade (`docs/reference/pi-sdk-notes.md`).
+- OAuth credentials for remote MCP servers share machine-level `~/.pi/agent/mcp-auth.json` because `McpOAuthCredentialStore` is not root-exported; unclean process crashes (SIGKILL) can still leave stdio child processes behind until cleaned up externally.
+
+## Alternatives Considered
+
+### Mutate `process.env.PI_CODING_AGENT_DIR` to redirect `createMcpExtension()`
+
+- **Description**: Set `PI_CODING_AGENT_DIR={workspace}/.tachikoma/pi` at startup so `createMcpExtension()`'s default `getAgentDir()` reads workspace `mcp.json`, `mcp.log`, and `mcp-auth.json`.
+- **Why rejected**: Process-global mutation would break machine-level `~/.pi/agent/auth.json` fallback resolution and leak into child processes spawned by the `bash` tool, interfering with any personal `pi` invocation.
+
+### Adopt `AgentSessionRuntime` for session lifecycle
+
+- **Description**: Replace `AgentManager`'s direct `createAgentSession` management with `createAgentSessionRuntime` to get built-in `session_shutdown` and `settleCredentialWrites()` disposal.
+- **Why rejected**: `AgentSessionRuntime` models one interactive slot replaced in-place via `/new`/`/resume`/`/fork`, does not load pi's built-in extensions or fix `createMcpExtension()`'s `getAgentDir()`, and still leaves concurrent forks, background tasks, and headless side runs outside its lifecycle. `disposeSession` plus one `settleCredentialWrites()` call on exit achieves identical teardown with minimal footprint.
+
+### Default omitted `exposure` in `mcp.json` to `"direct"`
+
+- **Description**: Override pi's default `"codemode"` exposure so every configured MCP server declares all of its tools upfront.
+- **Why rejected**: Bloats the model prompt for large MCP servers, removes the deferred-loading path, and diverges from stock pi. Activating both `codemode` (`mode: "on"`) and `tool_search` by default makes stock `"codemode"`/`"deferred"` servers immediately reachable from code mode and loadable via `tool_search`, while `"exposure": "direct"` opts individual servers or tools into immediate direct declaration plus code mode.
+
+### Load pi built-ins in delegated subagents (`bindSubagentFactories`)
+
+- **Description**: Include `codemode`, `tool-search`, and `mcp` when `delegate_to_agent` opens a subagent session with `extensionTools`.
+- **Why rejected**: Keeps delegated subagents strictly isolated and fast per [ADR-015](ADR-015-subagent-extension-tool-grants.md) (async MCP server startup would not be ready during synchronous `getAllTools()` grant validation). Can be revisited as a dedicated extension to ADR-015 if subagent MCP grants become needed.
+
+---
+
+## Notes
+
+- Related: [ADR-001](ADR-001-agent-sdk.md) (partially superseded — MCP built-in adoption), [ADR-014](ADR-014-session-source-of-truth.md), [ADR-015](ADR-015-subagent-extension-tool-grants.md).
+- Verified SDK details and mirrored-internal re-check items live in `docs/reference/pi-sdk-notes.md`.

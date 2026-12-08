@@ -9,7 +9,7 @@ Tachikoma needs an agent runtime that is native to TypeScript, embeds in-process
 
 ## Decision
 
-Build on the **pi agent SDK** (`@earendil-works/pi-coding-agent`), embedded via `createAgentSession`, with `@earendil-works/pi-ai` for side-channel completions (boundary detection, summaries, extraction). The version is **pinned exact** (currently 1.6.0, with `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` pinned to the same version) and re-verified against the shipped docs and `.d.ts` on every upgrade.
+Build on the **pi agent SDK** (`@earendil-works/pi-coding-agent`), embedded via `createAgentSession`, with `@earendil-works/pi-ai` for side-channel completions (boundary detection, summaries, extraction). The version is **pinned exact** (currently 1.8.0, with `@earendil-works/pi-ai` and `@earendil-works/pi-agent-core` pinned to the same version) and re-verified against the shipped docs and `.d.ts` on every upgrade.
 
 Key properties driving the choice:
 
@@ -42,6 +42,8 @@ exactly Tachikoma's own.
 
 - **Pre-1.0 churn**: the API moves fast; mitigated by pinning the exact version and maintaining verified SDK notes (`docs/reference/pi-sdk-notes.md`) that are re-checked on every bump
 - **No MCP support, by design**: acceptable — SDK sessions do not load pi's built-in MCP, codemode and tool-search extensions, and Tachikoma adds none of them. Plain `registerTool()` registrations cover every current tool need; connecting to external MCP servers would mean opting into pi's MCP extension, which is a decision of its own
+
+  > **Superseded by [ADR-017](ADR-017-pi-builtin-extensions.md)** (MCP, codemode, and tool-search built-in extensions). Tachikoma loads pi's SDK-exported built-in extensions (`codemode`, `tool-search`, `mcp`) as replaceable built-ins for main, reachable-allowlist fork, and background task sessions with workspace-isolated `mcp.json`/`mcp.log` and `session_shutdown` disposal. First-party Tachikoma tools continue registering directly via `pi.registerTool()`.
 - Smaller ecosystem and community than the Claude Agent SDK
 
 ## Alternatives Considered
