@@ -1,3 +1,12 @@
+# [3.85.0](https://github.com/asermax/tachikoma/compare/v3.84.6...v3.85.0) (2026-12-09)
+
+
+### Features
+
+* **agent:** emit session_shutdown before disposing a session ([a2e6978](https://github.com/asermax/tachikoma/commit/a2e69789737b0dc92f5413e5437c67d2a6e90bd9))
+* **agent:** load pi's built-in extensions and workspace MCP servers ([22ac64b](https://github.com/asermax/tachikoma/commit/22ac64bd7ad37ea7e9950b5e549d79f8c9ec611a))
+* **telegram:** label codemode and tool_search in the activity line ([74b10a1](https://github.com/asermax/tachikoma/commit/74b10a137bf1f8d581ef08860dd07ef44807a8ac))
+
 ## [3.84.6](https://github.com/asermax/tachikoma/compare/v3.84.5...v3.84.6) (2026-11-29)
 
 
