@@ -7,6 +7,7 @@ import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentManager } from "../src/agent/manager.ts";
+import type { ThinkingLevel } from "../src/config/schema.ts";
 import { Coordinator } from "../src/coordinator.ts";
 import { type AppDatabase, createDatabase, runMigrations } from "../src/db/index.ts";
 import { KeyValueState } from "../src/db/state.ts";
@@ -46,13 +47,14 @@ const createFakeLog = () => {
   return Object.assign(log, { child: () => log }) as unknown as Logger;
 };
 
-const message = (id: string, role: "user" | "assistant", text: string) => ({
-  type: "message" as const,
-  id,
-  parentId: null,
-  timestamp: "2026-06-14T10:00:00.000Z",
-  message: { role, content: [{ type: "text", text }] },
-});
+const message = (id: string, role: "user" | "assistant", text: string): SessionEntry =>
+  ({
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: "2026-06-14T10:00:00.000Z",
+    message: { role, content: [{ type: "text", text }] },
+  }) as unknown as SessionEntry;
 
 interface CollapseSession {
   session: AgentSession;
@@ -127,7 +129,8 @@ const makeCollapseSession = (sessionFile: string, initial: SessionEntry[]): Coll
   };
 };
 
-const createAgent = (initial: SessionEntry[]) => {
+/** A structural agent over the given entries; a `thinkingLevel` is the suffix of every role it resolves. */
+const createAgent = (initial: SessionEntry[], thinkingLevel?: ThinkingLevel) => {
   const cache = new Map<string, CollapseSession>();
   return {
     agent: {
@@ -137,7 +140,11 @@ const createAgent = (initial: SessionEntry[]) => {
         return cache.get(file)?.session as AgentSession;
       }),
       tiers: {
-        resolve: () => ({ model: { provider: "anthropic", id: "claude" }, fromPiDefaults: false }),
+        resolve: () => ({
+          model: { provider: "anthropic", id: "claude" },
+          fromPiDefaults: false,
+          ...(thinkingLevel != null ? { thinkingLevel } : {}),
+        }),
       },
       apiKeyFor: vi.fn(async () => undefined),
       // The side runner asks pi's settings for a default thinking level; this agent has none.
@@ -222,6 +229,29 @@ describe("Coordinator trunk close — live-branch collapse", () => {
     // A clean close retires the trunk and records when it ran — the coordinator clock at the close.
     expect(trunkState.listUnclosed()).toEqual([]);
     expect(trunkState.getLastCloseAt()).toBe("2026-06-15T10:00:00.000Z");
+  });
+
+  it("runs the trunk-close summary at its tier's thinking level", async () => {
+    completeSimpleMock.mockResolvedValue(assistantResult("summary"));
+
+    const initial = [
+      message("u1", "user", "one last thing"),
+      message("a1", "assistant", "sure thing"),
+    ];
+    // The processor role carrying a level, as `[agent].processor = "provider/model:low"` writes it.
+    // The summarizer hands `complete` its tier and nothing else, so the level sent is the tier's.
+    const { agent, getSession } = createAgent(initial, "low");
+    const { coordinator, trunkState } = makeCoordinator(db, agent);
+
+    const file = join(dir, "yesterday.jsonl");
+    await writeFile(file, "");
+    trunkState.addUnclosed(file);
+
+    await coordinator.recoverStaleTrunks();
+
+    expect(getSession(file)?.branchCalls).toHaveLength(1);
+    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+    expect(completeSimpleMock.mock.calls[0]?.[2]).toMatchObject({ reasoning: "low" });
   });
 
   it("skips the collapse when the live branch has no assistant turn", async () => {
