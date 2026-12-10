@@ -1,16 +1,6 @@
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
-import {
-  type ChatJobEntry,
-  type ClassificationJob,
-  type ClassifierJobEntry,
-  type JobAttemptContext,
-  type JobEntry,
-  type JobShapes,
-  runClassificationJob,
-} from "../../src/agent/classifier-jobs.ts";
-import type { ChoiceRequest } from "../../src/agent/side-run.ts";
+import type { ClassificationJob, JobEntry } from "../../src/agent/classifier-jobs.ts";
 import { textMessage } from "../../src/domain/message.ts";
 import { SESSION_TOPIC_CHANGED_EVENT } from "../../src/events.ts";
 import type {
@@ -23,31 +13,18 @@ import { TANGENT_FOCUS_CUSTOM_TYPE } from "../../src/extensions/boundary/focus.t
 import boundary from "../../src/extensions/boundary/index.ts";
 import { RELATED_BRANCH_CUSTOM_TYPE } from "../../src/extensions/boundary/related.ts";
 import { BOOMERANG_STATE } from "../../src/sessions/trunk.ts";
+import {
+  type ChooseCall,
+  callAt,
+  jevEntry,
+  type LogLine,
+  roleEntry,
+  runnerOver,
+} from "../agent/helpers.ts";
 
 const fakeLog = { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() };
 
 // --- The fake side runner's classification jobs (a structural fake: no provider, no network) ---
-
-/** The classifier role's own chat entry — a job's whole list when no list is written for it. */
-const roleEntry: ChatJobEntry = {
-  kind: "chat",
-  source: "role",
-  ref: "zai/glm-5.4:low",
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-  thinkingLevel: "low",
-};
-
-/** A classifier-type entry: TypeSafe's Jev, a pi classifier model. */
-const jevEntry: ClassifierJobEntry = {
-  kind: "classifier",
-  source: "list",
-  ref: "typesafe/jev-latest",
-  model: {
-    provider: "typesafe",
-    id: "jev-latest",
-    type: "classifier",
-  } as unknown as ClassifierModel<ClassifierApi>,
-};
 
 interface SetupConfig {
   enabled?: boolean;
@@ -87,17 +64,7 @@ const setup = (config: SetupConfig = {}): SetupResult => {
   const classify = vi.fn().mockResolvedValue({ branchId: null, reason: "none" });
   const choose = vi.fn();
   const entriesOf = new Map<ClassificationJob, readonly JobEntry[]>();
-  const runJob = vi.fn().mockImplementation(
-    <T>(
-      job: ClassificationJob,
-      shapes: JobShapes<T>,
-      options: { signal?: AbortSignal } = {},
-    ): Promise<T> =>
-      runClassificationJob(job, entriesOf.get(job) ?? [roleEntry], shapes, {
-        log: { debug: fakeLog.debug, warn: fakeLog.warn },
-        signal: options.signal,
-      }),
-  );
+  const runJob = runnerOver(fakeLog, (job) => entriesOf.get(job) ?? [roleEntry]);
   const deliver = vi.fn();
   const status = vi.fn();
   const emit = vi.fn();
@@ -233,12 +200,11 @@ const trunkWithBranch = (
 };
 
 /**
- * Fork mock whose turn resolves with the given classifier JSON. `ask` is the read the decision's
- * chat shape makes; `prompt` sits beside it as on a real fork.
+ * Fork mock whose turn resolves with the given classifier JSON, as the decision's chat shape reads
+ * it: through `ask`.
  */
 const forkDeciding = (decision: string) => ({
   ask: vi.fn().mockResolvedValue(`{"decision":"${decision}","reason":"r"}`),
-  prompt: vi.fn().mockResolvedValue(`{"decision":"${decision}","reason":"r"}`),
   dispose: vi.fn().mockResolvedValue(undefined),
 });
 
@@ -460,11 +426,7 @@ describe("boundary middleware", () => {
     expect(runJob.mock.calls[0]).toHaveLength(2);
     expect(choose).toHaveBeenCalledTimes(1);
 
-    const [entry, request, attempt] = choose.mock.calls[0] as [
-      ClassifierJobEntry,
-      ChoiceRequest,
-      JobAttemptContext,
-    ];
+    const [entry, request, attempt] = callAt<ChooseCall>(choose);
     expect(entry).toEqual(jevEntry);
     expect(attempt).toEqual({ isLast: true, signal: undefined });
 
@@ -701,7 +663,7 @@ describe("boundary middleware", () => {
 
     // The fail-open line is the matcher's own, at error: it names every failed entry with its
     // reference and reason. The runner writes no line when every entry fails.
-    const [bindings, line] = fakeLog.error.mock.calls[0] as [Record<string, unknown>, string];
+    const [bindings, line] = callAt<LogLine>(fakeLog.error);
     expect(fakeLog.error).toHaveBeenCalledTimes(1);
     expect(line).toBe("related-branch match failed — injecting no pointer");
     expect(bindings.failed).toEqual([

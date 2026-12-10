@@ -1,12 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 
-import {
-  CLASSIFIER_CONVERSATION_CHARS,
-  CLASSIFIER_MESSAGE_CHARS,
-  choiceTable,
-  renderConversation,
-} from "../../src/agent/classifier-questions.ts";
+import { choiceTable, renderConversation } from "../../src/agent/classifier-questions.ts";
 
 /** A message entry on the session tree. `message` is what pi stores: its role and content. */
 const entry = (id: string, parentId: string | null, message: Record<string, unknown>) =>
@@ -62,7 +57,6 @@ describe("renderConversation", () => {
     expect(renderConversation(long, "u2", 3)).toBe(
       `[User]: ${"a".repeat(4_000)}\n\n[Assistant]: ${"b".repeat(4_000)}\n\n[User]: ${"c".repeat(4_000)}`,
     );
-    expect(CLASSIFIER_MESSAGE_CHARS).toBe(4_000);
   });
 
   it("keeps the last 48,000 characters of a long rendering", () => {
@@ -75,7 +69,6 @@ describe("renderConversation", () => {
 
     const rendered = renderConversation(long, "u15", 16);
 
-    expect(CLASSIFIER_CONVERSATION_CHARS).toBe(48_000);
     expect(rendered).toHaveLength(48_000);
     // The newest message is whole at the end; the oldest four are gone.
     expect(rendered.endsWith(`[User]: ${"P".repeat(4_000)}`)).toBe(true);

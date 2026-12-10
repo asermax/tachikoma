@@ -1,15 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
-import { ModelRegistry, ModelRuntime, type SettingsManager } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
-  type ChatJobEntry,
   ClassificationJobError,
-  type ClassifierJobEntry,
   ClassifierJobs,
   type JobEntry,
   JobReplyError,
@@ -17,11 +10,18 @@ import {
   jobFailureBindings,
   jobFailureReason,
   runClassificationJob,
-  type UnusableJobEntry,
 } from "../../src/agent/classifier-jobs.ts";
 import { ModelTiers, parseModelRef, type ResolvedTier } from "../../src/agent/models.ts";
 import { ConfigError } from "../../src/config/parse.ts";
 import type { Config, ThinkingLevel } from "../../src/config/schema.ts";
+import {
+  chatEntry,
+  jevEntry,
+  type OfflineRuntime,
+  offlineRuntime,
+  rejectionOf,
+  unusableEntry,
+} from "./helpers.ts";
 
 type Lists = Config["classification"];
 type Catalog = Record<string, { chat?: string[]; classifier?: string[] }>;
@@ -49,7 +49,7 @@ const fakeRegistry = (catalog: Catalog) => {
   };
 };
 
-const roleEntry = (
+const resolvedTier = (
   model: { provider: string; id: string } = glm,
   thinkingLevel?: ThinkingLevel,
 ): ResolvedTier =>
@@ -63,7 +63,7 @@ const roleEntry = (
 const build = (
   lists: Lists,
   catalog: Catalog = {},
-  resolved: ResolvedTier | Error = roleEntry(),
+  resolved: ResolvedTier | Error = resolvedTier(),
 ) => {
   const registry = fakeRegistry(catalog);
   const tiers = {
@@ -104,7 +104,7 @@ describe("ClassifierJobs.resolve", () => {
     const { jobs, find, findOfType, tiers } = build(
       { topicShift: ["typesafe/jev-latest"] },
       {},
-      roleEntry(glm, "low"),
+      resolvedTier(glm, "low"),
     );
 
     const entries: JobEntry[] = jobs.resolve("skillSelection");
@@ -128,14 +128,14 @@ describe("ClassifierJobs.resolve", () => {
   });
 
   it("a role entry carries its level and its ref reads as written", () => {
-    const leveled = build({}, {}, roleEntry(glm, "low")).jobs.resolve("skillSelection");
+    const leveled = build({}, {}, resolvedTier(glm, "low")).jobs.resolve("skillSelection");
 
     expect(leveled).toEqual([
       { kind: "chat", source: "role", ref: "zai/glm-5.4:low", model: glm, thinkingLevel: "low" },
     ]);
 
     // With no level the ref carries no suffix and the entry has no level at all.
-    const unleveled = build({}, {}, roleEntry(glm)).jobs.resolve("skillSelection");
+    const unleveled = build({}, {}, resolvedTier(glm)).jobs.resolve("skillSelection");
 
     expect(unleveled).toEqual([{ kind: "chat", source: "role", ref: "zai/glm-5.4", model: glm }]);
     expect(unleveled[0]).not.toHaveProperty("thinkingLevel");
@@ -377,23 +377,15 @@ describe("ClassificationJobError", () => {
  * credential is stored, because resolution does not consult credentials.
  */
 describe("ClassifierJobs.resolve on pi's registry", () => {
-  let runtimeDir: string;
   let registry: ModelRegistry;
+  let runtime: OfflineRuntime;
 
   beforeAll(async () => {
-    runtimeDir = await mkdtemp(join(tmpdir(), "tachi-classifier-jobs-"));
-    const modelRuntime = await ModelRuntime.create({
-      // A path of our own keeps the runtime off the operator's `~/.pi/agent`.
-      authPath: join(runtimeDir, "auth.json"),
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    registry = new ModelRegistry(modelRuntime);
+    runtime = await offlineRuntime();
+    registry = runtime.registry;
   });
 
-  afterAll(async () => {
-    await rm(runtimeDir, { recursive: true, force: true });
-  });
+  afterAll(() => runtime.dispose());
 
   const offlineJobs = (list: string[]): ClassifierJobs =>
     new ClassifierJobs({ skillSelection: list }, registry, {
@@ -464,30 +456,7 @@ describe("ClassifierJobs.resolve on pi's registry", () => {
 });
 
 // --- The runner and the reason mapping (Steps 10 and 11) ---
-
-/** A chat entry, as `ClassifierJobs` resolves one from a list. */
-const chat = (ref: string, thinkingLevel?: ThinkingLevel): ChatJobEntry => ({
-  kind: "chat",
-  source: "list",
-  ref,
-  model: glm as unknown as Model<Api>,
-  ...(thinkingLevel != null ? { thinkingLevel } : {}),
-});
-
-/** A classifier-type entry, as `ClassifierJobs` resolves one from a list. */
-const classifier = (ref: string): ClassifierJobEntry => ({
-  kind: "classifier",
-  source: "list",
-  ref,
-  model: jev as unknown as ClassifierModel<ClassifierApi>,
-});
-
-const unusable = (ref: string, reason: string): UnusableJobEntry => ({
-  kind: "unusable",
-  source: "list",
-  ref,
-  reason,
-});
+// The entries are the shared fixtures of ./helpers.ts, in the shape `ClassifierJobs` resolves.
 
 const makeLog = () => ({ debug: vi.fn(), warn: vi.fn() });
 
@@ -497,18 +466,7 @@ const makeShapes = () => ({
   classifier: vi.fn<JobShapes<string>["classifier"]>(),
 });
 
-/** The error `promise` rejects with; the case fails when it resolves instead. */
-const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> => {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected the call to reject");
-};
-
-const jevEntry = classifier("typesafe/jev-latest");
-const glmEntry = chat("zai/glm-5.4:low", "low");
+const glmEntry = chatEntry("zai/glm-5.4:low");
 
 describe("runClassificationJob", () => {
   it("the second entry handles the call when the first fails, and one warn line records both", async () => {
@@ -544,7 +502,7 @@ describe("runClassificationJob", () => {
 
   it("the first entry is attempted once and not again for that call", async () => {
     const shapes = makeShapes();
-    const other = chat("anthropic/claude-opus-4-5");
+    const other = chatEntry("anthropic/claude-opus-4-5");
     shapes.chat
       .mockRejectedValueOnce(new Error("side completion failed: 500"))
       .mockResolvedValueOnce("shift");
@@ -591,7 +549,7 @@ describe("runClassificationJob", () => {
     );
     const suffix =
       'classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix';
-    const broken = unusable("typesafe/jev-latest:low", suffix);
+    const broken = unusableEntry("typesafe/jev-latest:low", suffix);
     const log = makeLog();
 
     const error = await rejectionOf(
@@ -644,7 +602,7 @@ describe("runClassificationJob", () => {
 
   it("an unusable entry runs no shape and fails with its reason at its position", async () => {
     const shapes = makeShapes();
-    const broken = unusable("not-a-reference", parserReason("not-a-reference"));
+    const broken = unusableEntry("not-a-reference", parserReason("not-a-reference"));
     shapes.classifier.mockRejectedValue(new Error("Provider is not configured: typesafe"));
     shapes.chat.mockResolvedValue("shift");
     const log = makeLog();
@@ -700,7 +658,7 @@ describe("runClassificationJob", () => {
     const shapes = makeShapes();
     shapes.classifier.mockRejectedValue(new Error("down"));
     shapes.chat.mockResolvedValue("shift");
-    const broken = unusable("typesafe/jev-latest:low", "takes no thinking level");
+    const broken = unusableEntry("typesafe/jev-latest:low", "takes no thinking level");
     const entries = [jevEntry, broken, glmEntry];
 
     await runClassificationJob("topicShift", entries, shapes, {

@@ -1,22 +1,15 @@
 import { createHash } from "node:crypto";
 
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
+import { describe, expect, it, type Mock, vi } from "vitest";
 
 import {
-  type ChatJobEntry,
   type ClassificationJob,
   ClassificationJobError,
-  type ClassifierJobEntry,
-  type JobAttemptContext,
   type JobEntry,
   type JobShapes,
-  runClassificationJob,
-  type UnusableJobEntry,
 } from "../../src/agent/classifier-jobs.ts";
 import type { ShadowForkOptions } from "../../src/agent/manager.ts";
-import type { ChoiceAnswer, ChoiceRequest } from "../../src/agent/side-run.ts";
 import {
   classifyShift,
   type ShiftDecision,
@@ -24,92 +17,30 @@ import {
   type ShiftInput,
 } from "../../src/extensions/boundary/classifier.ts";
 import type { Logger } from "../../src/log.ts";
+import {
+  type ChooseCall,
+  callAt,
+  chatEntry,
+  choiceAnswer,
+  jevEntry,
+  type LogLine,
+  type Procedure,
+  roleEntry,
+  runnerOver,
+  TAKES_NO_LEVEL_REASON,
+  unusableEntry,
+} from "../agent/helpers.ts";
 
 // The decision's logger, and the fake side runner's with it: the side runner logs a job's lines on
 // the extension's own logger, so a case reads both from one place.
 const fakeLogMocks = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-const fakeLog = Object.assign(fakeLogMocks, { child: () => fakeLog }) as unknown as Logger;
+const fakeLog = fakeLogMocks as unknown as Logger;
 
 // --- The fake side runner's classification job (a structural fake: no provider, no network) ---
 
-/** vitest's `Procedure`, the type a bare `vi.fn()` mocks. The package root does not export it by name. */
-type Procedure = NonNullable<ReturnType<MockInstance["getMockImplementation"]>>;
-
-/** The classifier role's own chat entry — a job's whole list when no list is written for it. */
-const roleEntry: ChatJobEntry = {
-  kind: "chat",
-  source: "role",
-  ref: "zai/glm-5.4:low",
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-  thinkingLevel: "low",
-};
-
-/** A chat entry written under `[classification]`. */
-const chatEntry = (ref: string): ChatJobEntry => ({
-  kind: "chat",
-  source: "list",
-  ref,
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-});
-
-/** A classifier-type entry: TypeSafe's Jev, a pi classifier model. */
-const jevEntry: ClassifierJobEntry = {
-  kind: "classifier",
-  source: "list",
-  ref: "typesafe/jev-latest",
-  model: {
-    provider: "typesafe",
-    id: "jev-latest",
-    type: "classifier",
-  } as unknown as ClassifierModel<ClassifierApi>,
-};
-
-/** A reference that cannot resolve; it keeps its position and fails every call without making one. */
-const unusableEntry = (ref: string, reason: string): UnusableJobEntry => ({
-  kind: "unusable",
-  source: "list",
-  ref,
-  reason,
-});
-
-/** A classifier entry's answer: `choice` is its top pick, chosen with `probability`. */
-const answer = (choice: string, probability = 0.9): ChoiceAnswer => ({
-  choice,
-  probabilities: { [choice]: probability },
-  confidence: probability,
-});
-
-/**
- * A fake `runJob` over the job's entries: the real fallback runner, on the extension's logger. The
- * implementation is generic and the mock stays loosely typed on purpose, or it could not stand in
- * for the side runner's own `runJob`.
- */
-const runnerOver = (entries: readonly JobEntry[]) =>
-  vi
-    .fn()
-    .mockImplementation(
-      <T>(
-        job: ClassificationJob,
-        shapes: JobShapes<T>,
-        options: { signal?: AbortSignal } = {},
-      ): Promise<T> =>
-        runClassificationJob(job, entries, shapes, { log: fakeLog, signal: options.signal }),
-    );
-
 /** What the cases read of the decision's calls, one type per call. */
 type RunJobCall = [job: ClassificationJob, shapes: JobShapes<ShiftDecision>];
-type ChooseCall = [entry: ClassifierJobEntry, request: ChoiceRequest, context: JobAttemptContext];
 type ForkCall = [sessionFile: string, options: ShadowForkOptions];
-/** A log line as the cases read it: its bindings, then its message. */
-type Line = [bindings: Record<string, unknown>, message: string];
-
-/** The n-th call a mock received, as the case reads it; the case fails when there is no such call. */
-const callAt = <Call>(mock: Mock<Procedure>, call = 0): Call => {
-  const args = mock.mock.calls[call];
-  if (args == null)
-    throw new Error(`expected a call ${call + 1}; the mock has ${mock.mock.calls.length}`);
-  return args as Call;
-};
 
 /**
  * A shadow fork as the cases script it. `ask` is the read the chat shape makes; `prompt` is here so
@@ -126,7 +57,7 @@ const ERRORED_TURN = new Error('shadow fork turn ended with stopReason "error": 
 
 const makeDeps = (overrides: Partial<ShiftDeps> = {}): ShiftDeps => ({
   shadowFork: vi.fn(),
-  side: { runJob: runnerOver([roleEntry]), choose: vi.fn() },
+  side: { runJob: runnerOver(fakeLog, [roleEntry]), choose: vi.fn() },
   getSystemPrompt: () => "live-prompt",
   log: fakeLog,
   ...overrides,
@@ -225,7 +156,7 @@ describe("classifyShift", () => {
   });
 
   it("the empty-branch guard calls no job", async () => {
-    const runJob = runnerOver([jevEntry, roleEntry]);
+    const runJob = runnerOver(fakeLog, [jevEntry, roleEntry]);
     const choose = vi.fn();
     const shadowFork = vi.fn();
     const deps = makeDeps({ shadowFork, side: { runJob, choose } });
@@ -360,7 +291,7 @@ describe("classifyShift", () => {
       const shadowFork = vi.fn().mockResolvedValue(fork);
       const deps = makeDeps({
         shadowFork,
-        side: { runJob: runnerOver([chatEntry("zai/glm-5.4:low")]), choose: vi.fn() },
+        side: { runJob: runnerOver(fakeLog, [chatEntry("zai/glm-5.4:low")]), choose: vi.fn() },
       });
 
       await classifyShift(deps, input);
@@ -383,7 +314,7 @@ describe("classifyShift", () => {
       const shadowFork = vi.fn().mockResolvedValueOnce(errored).mockResolvedValueOnce(answering);
       const deps = makeDeps({
         shadowFork,
-        side: { runJob: runnerOver([first, last]), choose: vi.fn() },
+        side: { runJob: runnerOver(fakeLog, [first, last]), choose: vi.fn() },
       });
 
       await expect(classifyShift(deps, input)).resolves.toBe("shift");
@@ -408,10 +339,10 @@ describe("classifyShift", () => {
       // turn wrote — here nothing.
       const fork = forkReturning("");
       fork.ask.mockRejectedValue(ERRORED_TURN);
-      const choose = vi.fn().mockResolvedValue(answer("shift", 0.91));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("shift", 0.91));
       const deps = makeDeps({
         shadowFork: vi.fn().mockResolvedValue(fork),
-        side: { runJob: runnerOver([chatEntry("zai/glm-5.4"), jevEntry]), choose },
+        side: { runJob: runnerOver(fakeLog, [chatEntry("zai/glm-5.4"), jevEntry]), choose },
       });
 
       await expect(classifyShift(deps, input)).resolves.toBe("shift");
@@ -426,7 +357,7 @@ describe("classifyShift", () => {
 
       // The runner's one warn line records the failed entry with its reason, and the entry that
       // took over. A hand-over is not a failure of the decision: no error line.
-      const [bindings, line] = callAt<Line>(fakeLogMocks.warn);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.warn);
       expect(fakeLogMocks.warn).toHaveBeenCalledOnce();
       expect(line).toBe("classification job used a later entry");
       expect(bindings).toMatchObject({
@@ -447,7 +378,7 @@ describe("classifyShift", () => {
       const shadowFork = vi.fn().mockResolvedValueOnce(refusing).mockResolvedValueOnce(answering);
       const deps = makeDeps({
         shadowFork,
-        side: { runJob: runnerOver([first, last]), choose: vi.fn() },
+        side: { runJob: runnerOver(fakeLog, [first, last]), choose: vi.fn() },
       });
 
       await expect(classifyShift(deps, input)).resolves.toBe("shift");
@@ -460,7 +391,7 @@ describe("classifyShift", () => {
 
       // The reply is the first entry's failure, named on the runner's one warn line. A hand-over is
       // not a failure of the decision: no error line.
-      const [bindings, line] = callAt<Line>(fakeLogMocks.warn);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.warn);
       expect(fakeLogMocks.warn).toHaveBeenCalledOnce();
       expect(line).toBe("classification job used a later entry");
       expect(bindings).toMatchObject({
@@ -480,7 +411,7 @@ describe("classifyShift", () => {
 
       // The decision still fails open, but no longer silently: the job's one entry failed, and the
       // error line names it with why.
-      const [bindings, line] = callAt<Line>(fakeLogMocks.error);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.error);
       expect(fakeLogMocks.error).toHaveBeenCalledOnce();
       expect(line).toBe(FAILED_LINE);
       expect(bindings.failed).toEqual([
@@ -490,8 +421,8 @@ describe("classifyShift", () => {
 
     it("a classifier entry opens no fork and its decision is the result", async () => {
       const shadowFork = vi.fn();
-      const choose = vi.fn().mockResolvedValue(answer("set-checkpoint", 0.87));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("set-checkpoint", 0.87));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ shadowFork, side: { runJob, choose } });
 
       await expect(classifyShift(deps, input)).resolves.toBe("set-checkpoint");
@@ -523,8 +454,8 @@ describe("classifyShift", () => {
     });
 
     it("the criteria are the decisions valid for the state", async () => {
-      const choose = vi.fn().mockResolvedValue(answer("continue", 0.8));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("continue", 0.8));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ side: { runJob, choose } });
 
       // No checkpoint active.
@@ -564,8 +495,8 @@ describe("classifyShift", () => {
     });
 
     it("the instructions carry B1's rule, its five worked cases and the candidate message", async () => {
-      const choose = vi.fn().mockResolvedValue(answer("continue", 0.8));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("continue", 0.8));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ side: { runJob, choose } });
 
       await classifyShift(deps, input);
@@ -616,8 +547,8 @@ describe("classifyShift", () => {
         ),
       );
       const sibling = entry("sibling", "e19", "user", "off the leaf's path");
-      const choose = vi.fn().mockResolvedValue(answer("continue", 0.8));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("continue", 0.8));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ side: { runJob, choose } });
 
       await classifyShift(deps, {
@@ -640,8 +571,8 @@ describe("classifyShift", () => {
     it("a decision that was not offered fails the attempt", async () => {
       // `summarize-to-checkpoint` is a decision the job knows, but not one this call offered: no
       // checkpoint is active.
-      const choose = vi.fn().mockResolvedValue(answer("summarize-to-checkpoint", 0.9));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("summarize-to-checkpoint", 0.9));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ side: { runJob, choose } });
 
       await expect(classifyShift(deps, input)).resolves.toBe("continue");
@@ -650,7 +581,7 @@ describe("classifyShift", () => {
       // decision, and not silently as `continue`. Asked once — the entry is the last, so nothing
       // of Tachikoma's retries it.
       expect(choose).toHaveBeenCalledOnce();
-      const [bindings, line] = callAt<Line>(fakeLogMocks.error);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.error);
       expect(fakeLogMocks.error).toHaveBeenCalledOnce();
       expect(line).toBe(FAILED_LINE);
       expect(bindings.failed).toEqual([
@@ -659,8 +590,8 @@ describe("classifyShift", () => {
     });
 
     it("no signal is passed: the job gets no Tachikoma deadline", async () => {
-      const choose = vi.fn().mockResolvedValue(answer("continue", 0.8));
-      const runJob = runnerOver([jevEntry]);
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("continue", 0.8));
+      const runJob = runnerOver(fakeLog, [jevEntry]);
       const deps = makeDeps({ side: { runJob, choose } });
 
       await classifyShift(deps, input);
@@ -684,7 +615,7 @@ describe("classifyShift", () => {
       expect(fork.ask).toHaveBeenCalledOnce();
       expect(fork.dispose).toHaveBeenCalledOnce();
 
-      const [bindings, line] = callAt<Line>(fakeLogMocks.error);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.error);
       expect(fakeLogMocks.error).toHaveBeenCalledOnce();
       expect(line).toBe(FAILED_LINE);
       expect(bindings.failed).toEqual([
@@ -709,11 +640,8 @@ describe("classifyShift", () => {
       const deps = makeDeps({
         shadowFork,
         side: {
-          runJob: runnerOver([
-            unusableEntry(
-              "typesafe/jev-latest:low",
-              'classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-            ),
+          runJob: runnerOver(fakeLog, [
+            unusableEntry("typesafe/jev-latest:low", TAKES_NO_LEVEL_REASON),
             jevEntry,
             chatEntry("zai/glm-5.4"),
             roleEntry,
@@ -728,18 +656,14 @@ describe("classifyShift", () => {
       expect(shadowFork).toHaveBeenCalledTimes(2);
 
       // The runner writes no line when every entry fails, so the decision's is the only one.
-      const [bindings, line] = callAt<Line>(fakeLogMocks.error);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.error);
       expect(fakeLogMocks.error).toHaveBeenCalledOnce();
       expect(fakeLogMocks.warn).not.toHaveBeenCalled();
       expect(line).toBe(FAILED_LINE);
 
       // It names each failed entry with its reference and reason.
       expect(bindings.failed).toEqual([
-        {
-          ref: "typesafe/jev-latest:low",
-          reason:
-            'unusable entry: classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-        },
+        { ref: "typesafe/jev-latest:low", reason: `unusable entry: ${TAKES_NO_LEVEL_REASON}` },
         {
           ref: "typesafe/jev-latest",
           reason: "provider error: Provider is not configured: typesafe",
@@ -765,7 +689,7 @@ describe("classifyShift", () => {
         entries: readonly JobEntry[] = [roleEntry],
       ): Promise<ShiftDecision> =>
         classifyShift(
-          makeDeps({ shadowFork, side: { runJob: runnerOver(entries), choose: vi.fn() } }),
+          makeDeps({ shadowFork, side: { runJob: runnerOver(fakeLog, entries), choose: vi.fn() } }),
           input,
         );
 

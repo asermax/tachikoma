@@ -196,6 +196,12 @@ const makeSources = (
   ...overrides,
 });
 
+/** A manager over the default workspace, sources and log. */
+const makeManager = (
+  log = makeLog(),
+  classification: import("../../src/config/schema.ts").Config["classification"] = {},
+) => AgentManager.create(makeWorkspace(), makeConfig(classification), makeSources(), log);
+
 const makeSession = (
   overrides: Partial<{
     prompt: ReturnType<typeof vi.fn>;
@@ -423,12 +429,7 @@ describe("AgentManager.apiKeyFor", () => {
 describe("AgentManager.classifierJobs", () => {
   it("owns a job resolver over its registry and tiers", async () => {
     const model = { provider: "zai", id: "glm-5.4" };
-    const manager = await AgentManager.create(
-      makeWorkspace(),
-      makeConfig(),
-      makeSources(),
-      makeLog(),
-    );
+    const manager = await makeManager();
     recorded(tiersInstances, "resolve").mockReturnValue({
       model,
       thinkingLevel: "low",
@@ -443,12 +444,7 @@ describe("AgentManager.classifierJobs", () => {
     expect(recorded(tiersInstances, "resolve")).toHaveBeenCalledWith("classifier");
 
     // A written reference is looked up in the manager's registry, classifier type first.
-    const listed = await AgentManager.create(
-      makeWorkspace(),
-      makeConfig({ skillSelection: ["zai/glm-5.4"] }),
-      makeSources(),
-      makeLog(),
-    );
+    const listed = await makeManager(makeLog(), { skillSelection: ["zai/glm-5.4"] });
     recorded(registryInstances, "find").mockReturnValue(model);
 
     expect(listed.classifierJobs.resolve("skillSelection")).toEqual([
@@ -478,12 +474,7 @@ describe("settingsWithoutAutoRetry", () => {
     } as const;
     settingsState.settings = settings;
     settingsState.projectTrusted = false;
-    const manager = await AgentManager.create(
-      makeWorkspace(),
-      makeConfig(),
-      makeSources(),
-      makeLog(),
-    );
+    const manager = await makeManager();
 
     const copy = settingsWithoutAutoRetry(manager.settingsManager);
 
@@ -498,12 +489,7 @@ describe("settingsWithoutAutoRetry", () => {
 
   it("the copy turns the retry off alone when the shared settings have no retry block", async () => {
     settingsState.settings = { defaultTools: ["read"] };
-    const manager = await AgentManager.create(
-      makeWorkspace(),
-      makeConfig(),
-      makeSources(),
-      makeLog(),
-    );
+    const manager = await makeManager();
 
     settingsWithoutAutoRetry(manager.settingsManager);
 
@@ -902,7 +888,7 @@ describe("AgentManager.open", () => {
 
   it("open builds a private settings copy with auto-retry off and hands it to the loader and the session", async () => {
     const log = makeLog();
-    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+    const manager = await makeManager(log);
 
     await manager.open({ autoRetry: false });
 
@@ -924,7 +910,7 @@ describe("AgentManager.open", () => {
 
   it("open shares the settings manager unless auto-retry is off", async () => {
     const log = makeLog();
-    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+    const manager = await makeManager(log);
 
     await manager.open();
     await manager.open({ autoRetry: true });
@@ -989,10 +975,6 @@ describe("AgentManager.forkAndContinue", () => {
 describe("AgentManager.shadowFork", () => {
   const makeForkSession = (text: string) =>
     makeSession({ messages: [{ role: "assistant", content: [{ type: "text", text }] }] });
-
-  /** A manager over the fixture workspace, with a logger a case can read. */
-  const makeManager = async (log = makeLog()) =>
-    AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
 
   /** A fork whose one turn ended with `stopReason`; a failed one carries pi's error message. */
   const makeTurnSession = (turn: { stopReason: string; errorMessage?: string; text?: string }) =>

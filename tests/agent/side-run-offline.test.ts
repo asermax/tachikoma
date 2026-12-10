@@ -1,15 +1,12 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClassifierJobEntry, JobAttemptContext } from "../../src/agent/classifier-jobs.ts";
 import type { AgentManager } from "../../src/agent/manager.ts";
 import { type ChoiceRequest, SideRunner } from "../../src/agent/side-run.ts";
 import type { ThinkingLevel } from "../../src/config/schema.ts";
 import { fakeLogger } from "../git/helpers.ts";
+import { type OfflineRuntime, offlineRuntime, rejectionOf } from "./helpers.ts";
 
 /**
  * What a side completion puts on the wire, end to end: the real `SideRunner.complete` over
@@ -33,7 +30,7 @@ const STREAMED_REPLY = [
   "",
 ].join("\n\n");
 
-let runtimeDir: string;
+let runtime: OfflineRuntime;
 let model: Model<Api>;
 
 /** The JSON body of each request the stubbed `fetch` received. */
@@ -51,24 +48,16 @@ const recordingFetch = async (...args: Parameters<typeof fetch>): Promise<Respon
 
 describe("SideRunner.complete on the wire", () => {
   beforeAll(async () => {
-    runtimeDir = await mkdtemp(join(tmpdir(), "tachi-side-run-offline-"));
-    const modelRuntime = await ModelRuntime.create({
-      // A path of our own keeps the runtime off the operator's `~/.pi/agent`; no credential is
-      // stored, because the request carries the key the side runner passes.
-      authPath: join(runtimeDir, "auth.json"),
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    const resolved = new ModelRegistry(modelRuntime).find(MODEL.provider, MODEL.id);
+    // No credential is stored: the request carries the key the side runner passes.
+    runtime = await offlineRuntime();
+    const resolved = runtime.registry.find(MODEL.provider, MODEL.id);
     if (resolved == null) {
       throw new Error(`pi's built-in catalog has no ${MODEL.provider}/${MODEL.id}`);
     }
     model = resolved;
   });
 
-  afterAll(async () => {
-    await rm(runtimeDir, { recursive: true, force: true });
-  });
+  afterAll(() => runtime.dispose());
 
   beforeEach(() => {
     bodies = [];
@@ -195,16 +184,6 @@ describe("SideRunner.choose on the wire", () => {
   const failure = (status: number, body: string) => async (): Promise<Response> =>
     new Response(body, { status });
 
-  /** The error `promise` rejects with; the case fails when it resolves instead. */
-  const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> => {
-    try {
-      await promise;
-    } catch (error) {
-      return error;
-    }
-    throw new Error("expected the call to reject");
-  };
-
   /** One request as the stub received it. */
   interface Sent {
     url: string;
@@ -213,7 +192,9 @@ describe("SideRunner.choose on the wire", () => {
     body: Record<string, unknown>;
   }
 
-  let runtimeDir: string;
+  let runtime: OfflineRuntime;
+  /** A runtime with no credential file, as a fresh install has none. */
+  let bare: OfflineRuntime;
   let registry: ModelRegistry;
   let entry: ClassifierJobEntry;
   /** Each request the stubbed `fetch` received, in order. */
@@ -237,15 +218,11 @@ describe("SideRunner.choose on the wire", () => {
   };
 
   beforeAll(async () => {
-    runtimeDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-offline-"));
-    const authPath = join(runtimeDir, "auth.json");
-    await writeFile(authPath, JSON.stringify({ typesafe: { type: "api_key", key: KEY } }));
-    const modelRuntime = await ModelRuntime.create({
-      authPath,
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    registry = new ModelRegistry(modelRuntime);
+    bare = await offlineRuntime();
+
+    // pi resolves the credential at request time, from the runtime's own file.
+    runtime = await offlineRuntime({ typesafe: { type: "api_key", key: KEY } });
+    registry = runtime.registry;
 
     const model = registry.findOfType("classifier", JEV.provider, JEV.id);
     if (model == null) {
@@ -255,7 +232,8 @@ describe("SideRunner.choose on the wire", () => {
   });
 
   afterAll(async () => {
-    await rm(runtimeDir, { recursive: true, force: true });
+    await runtime.dispose();
+    await bare.dispose();
   });
 
   beforeEach(() => {
@@ -313,20 +291,7 @@ describe("SideRunner.choose on the wire", () => {
     // which is where Tachikoma's `[env]` section puts one at startup. A stored key wins over it, so
     // the runtime has no credential file, as a fresh install has none.
     vi.stubEnv(KEY_VARIABLE, ENV_KEY);
-    const bareDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-env-"));
-    try {
-      const bare = new ModelRegistry(
-        await ModelRuntime.create({
-          authPath: join(bareDir, "auth.json"),
-          modelsPath: null,
-          refreshOnCreate: false,
-        }),
-      );
-
-      await choose({ isLast: false }, bare);
-    } finally {
-      await rm(bareDir, { recursive: true, force: true });
-    }
+    await choose({ isLast: false }, bare.registry);
 
     // pi read the variable when the request was made: the side runner passed no key, and nothing
     // of the kind is in Tachikoma's config.
@@ -371,15 +336,18 @@ describe("SideRunner.choose on the wire", () => {
   });
 
   it("a 500 on the last entry makes three requests", async () => {
-    answer = failure(500, "upstream exploded");
+    // A server-sent retry delay: pi-ai reads `retry-after-ms` before its own backoff, so the two
+    // retries wait a millisecond each instead of about 0.5 s and 1 s.
+    answer = async () =>
+      new Response("upstream exploded", { status: 500, headers: { "retry-after-ms": "1" } });
 
     const error = await rejectionOf(choose({ isLast: true }));
 
-    // pi-ai's default at 1.8.0: two retries, about 0.5 s and 1 s of backoff apart. The last entry
-    // keeps them, and Tachikoma adds no retry of its own around a classifier call.
+    // pi-ai's default at 1.8.0 is two retries on a 500. The last entry keeps them, and Tachikoma
+    // adds no retry of its own around a classifier call.
     expect(sent).toHaveLength(3);
     expect(error).toMatchObject({ message: "System One API error (500): upstream exploded" });
-  }, 15_000);
+  });
 
   it("a 200 without an answer fails the call", async () => {
     answer = json(200, { answers: {} });
@@ -397,23 +365,10 @@ describe("SideRunner.choose on the wire", () => {
     // this case, so the outcome is the same on a machine that holds one; the `afterEach` restores it.
     vi.stubEnv(KEY_VARIABLE, undefined);
 
-    // A second runtime, whose credential file does not exist yet: pi finds nothing stored.
-    const bareDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-bare-"));
-    try {
-      const bare = new ModelRegistry(
-        await ModelRuntime.create({
-          authPath: join(bareDir, "auth.json"),
-          modelsPath: null,
-          refreshOnCreate: false,
-        }),
-      );
+    // The runtime with no credential file: pi finds nothing stored, and nothing in the environment.
+    const error = await rejectionOf(choose({ isLast: true }, bare.registry));
 
-      const error = await rejectionOf(choose({ isLast: true }, bare));
-
-      expect(sent).toHaveLength(0);
-      expect(error).toMatchObject({ message: "Provider is not configured: typesafe" });
-    } finally {
-      await rm(bareDir, { recursive: true, force: true });
-    }
+    expect(sent).toHaveLength(0);
+    expect(error).toMatchObject({ message: "Provider is not configured: typesafe" });
   });
 });

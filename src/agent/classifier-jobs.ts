@@ -5,13 +5,15 @@ import { ConfigError } from "../config/parse.ts";
 import type { Config, ThinkingLevel } from "../config/schema.ts";
 import type { Logger } from "../log.ts";
 import { type ModelRef, type ModelTiers, parseModelRef } from "./models.ts";
+import { cutHead } from "./sanitize.ts";
 
 /**
- * The three per-turn classification jobs and the model lists they run on. Each job takes an ordered
- * list of entries under `[classification]`; `ClassifierJobs` resolves one against pi's registry,
- * and `runClassificationJob` walks it until an entry handles the call.
+ * The names of the three per-turn classification jobs — skill selection, topic shift and the
+ * related-branch match — each one a `[classification]` key. The `satisfies` clause fails `tsc`
+ * for a job with no config key and for a config key with no job. Read as a type only: a call
+ * site names its job by writing the key.
  */
-export const CLASSIFICATION_JOBS = {
+const CLASSIFICATION_JOBS = {
   skillSelection: "skillSelection",
   topicShift: "topicShift",
   relatedBranch: "relatedBranch",
@@ -74,17 +76,14 @@ export class ClassificationJobError extends Error {
 }
 
 /**
- * A reply that no strict parser can use. `reason` is already in the log vocabulary — `empty
- * reply`, `unparseable reply: …`, `no recognized decision` — so a failed attempt reports it as
- * it was thrown.
+ * A reply that no strict parser can use. Its message is already in the log vocabulary — `empty
+ * reply`, `no recognized decision` — so a failed attempt reports it as it was thrown. Text that is
+ * not JSON needs no such error: the runner words the parser's own as `unparseable reply: …`.
  */
 export class JobReplyError extends Error {
-  readonly reason: string;
-
   constructor(reason: string) {
     super(reason);
     this.name = "JobReplyError";
-    this.reason = reason;
   }
 }
 
@@ -92,13 +91,11 @@ export class JobReplyError extends Error {
 const REASON_CHARS = 200;
 
 /**
- * `text` on one line, at most {@link REASON_CHARS} characters. A cut that would split a surrogate
- * pair in two moves past the whole character.
+ * `text` on one line, at most {@link REASON_CHARS} characters. The cut is trimmed too: landing
+ * right after a space would otherwise leave that space at the end of the reason.
  */
-const reasonText = (text: string): string => {
-  const kept = text.replace(/\s+/g, " ").trim().slice(0, REASON_CHARS);
-  return (/[\ud800-\udbff]$/u.test(kept) ? kept.slice(0, -1) : kept).trim();
-};
+const reasonText = (text: string): string =>
+  cutHead(text.replace(/\s+/g, " ").trim(), REASON_CHARS).trim();
 
 /**
  * Why one attempt failed, in the log's vocabulary. A {@link JobReplyError} gives its own reason; a
@@ -109,7 +106,7 @@ const reasonText = (text: string): string => {
  * or body is read.
  */
 export const jobFailureReason = (error: unknown): string => {
-  if (error instanceof JobReplyError) return reasonText(error.reason);
+  if (error instanceof JobReplyError) return reasonText(error.message);
 
   const prefix =
     error instanceof ConfigError
@@ -170,12 +167,8 @@ export class ClassifierJobs {
 
     if (written == null || written.length === 0) return [this.roleEntry()];
 
-    const seen = new Set<string>();
-    return written.flatMap((ref) => {
-      if (seen.has(ref)) return [];
-      seen.add(ref);
-      return [this.listEntry(ref)];
-    });
+    // A `Set` keeps each reference's first occurrence, so the entries stay in the written order.
+    return [...new Set(written)].map((ref) => this.listEntry(ref));
   }
 
   /** What a job with no list runs on: the `classifier` role, resolved as any tier is. */
@@ -214,26 +207,35 @@ export class ClassifierJobs {
     const classifier = this.registry.findOfType("classifier", provider, id);
 
     if (classifier != null) {
-      return thinkingLevel != null
-        ? {
-            ...base,
-            kind: "unusable",
-            reason:
-              `classifier-type model "${provider}/${id}" takes no thinking level — ` +
-              `remove the ":${thinkingLevel}" suffix`,
-          }
-        : { ...base, kind: "classifier", model: classifier };
+      if (thinkingLevel != null) {
+        return {
+          ...base,
+          kind: "unusable",
+          reason:
+            `classifier-type model "${provider}/${id}" takes no thinking level — ` +
+            `remove the ":${thinkingLevel}" suffix`,
+        };
+      }
+
+      return { ...base, kind: "classifier", model: classifier };
     }
 
     const chat = this.registry.find(provider, id);
 
-    return chat != null
-      ? { ...base, kind: "chat", model: chat, ...(thinkingLevel != null ? { thinkingLevel } : {}) }
-      : {
-          ...base,
-          kind: "unusable",
-          reason: `model "${provider}/${id}" is not in pi's model registry`,
-        };
+    if (chat == null) {
+      return {
+        ...base,
+        kind: "unusable",
+        reason: `model "${provider}/${id}" is not in pi's model registry`,
+      };
+    }
+
+    return {
+      ...base,
+      kind: "chat",
+      model: chat,
+      ...(thinkingLevel != null ? { thinkingLevel } : {}),
+    };
   }
 }
 

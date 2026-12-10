@@ -1,5 +1,4 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
@@ -8,7 +7,6 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import {
   createAgentSession,
   DefaultResourceLoader,
-  ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -16,6 +14,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { settingsWithoutAutoRetry } from "../../src/agent/manager.ts";
 import { resolveSessionTools } from "../../src/agent/pi-builtins.ts";
 import { lastAssistantMessage } from "../../src/agent/side-run.ts";
+import { type OfflineRuntime, offlineRuntime } from "./helpers.ts";
 
 /**
  * A shadow fork's turn against pi's real session machinery.
@@ -49,8 +48,7 @@ interface OpenedFork {
   requests: string[];
 }
 
-let runtimeDir: string;
-let modelRuntime: ModelRuntime;
+let runtime: OfflineRuntime;
 let model: Model<Api>;
 /** The case's own directories: a workspace and the pi agent dir Tachikoma keeps inside it. */
 let caseDir: string;
@@ -116,7 +114,7 @@ const openForkSession = async (settingsManager: SettingsManager): Promise<Opened
     resourceLoader: loader,
     sessionManager: SessionManager.create(workDir, sessionsDir),
     settingsManager,
-    modelRuntime,
+    modelRuntime: runtime.runtime,
   });
   await session.bindExtensions({});
 
@@ -164,16 +162,10 @@ const settingsSnapshot = async (): Promise<Array<[string, number, string]>> => {
 
 describe("a shadow fork's turn on pi's session retry", () => {
   beforeAll(async () => {
-    runtimeDir = await mkdtemp(join(tmpdir(), "tachi-shadow-fork-offline-"));
-    const authPath = join(runtimeDir, "auth.json");
-    await writeFile(authPath, JSON.stringify({ anthropic: { type: "api_key", key: "test" } }));
-    modelRuntime = await ModelRuntime.create({
-      authPath,
-      // A null models path keeps the runtime off the operator's own model overrides too.
-      modelsPath: null,
-      refreshOnCreate: false,
-    });
-    const resolved = modelRuntime.getModel(MODEL.provider, MODEL.id);
+    // The credential on disk only satisfies `prompt()`'s auth preflight.
+    runtime = await offlineRuntime({ anthropic: { type: "api_key", key: "test" } });
+
+    const resolved = runtime.runtime.getModel(MODEL.provider, MODEL.id);
     if (resolved == null) {
       throw new Error(`pi's built-in catalog has no ${MODEL.provider}/${MODEL.id}`);
     }
@@ -181,7 +173,7 @@ describe("a shadow fork's turn on pi's session retry", () => {
   });
 
   beforeEach(async () => {
-    caseDir = await mkdtemp(join(runtimeDir, "case-"));
+    caseDir = await mkdtemp(join(runtime.dir, "case-"));
     workDir = join(caseDir, "ws");
     agentDir = join(caseDir, "agent");
     sessionsDir = join(workDir, "sessions");
@@ -194,9 +186,7 @@ describe("a shadow fork's turn on pi's session retry", () => {
     await rm(caseDir, { recursive: true, force: true });
   });
 
-  afterAll(async () => {
-    await rm(runtimeDir, { recursive: true, force: true });
-  });
+  afterAll(() => runtime.dispose());
 
   it("a failing turn makes four requests with pi's auto-retry on", async () => {
     const shared = await makeSharedManager();

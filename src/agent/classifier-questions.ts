@@ -2,34 +2,20 @@ import type { Message, TextContent } from "@earendil-works/pi-ai";
 import {
   buildSessionContext,
   convertToLlm,
+  type SessionContext,
   type SessionEntry,
   serializeConversation,
 } from "@earendil-works/pi-coding-agent";
 
+import { cutHead, cutTail } from "./sanitize.ts";
+
 /** A message's text is cut here before rendering — the evaluation's cap for user messages. */
-export const CLASSIFIER_MESSAGE_CHARS = 4_000;
+const CLASSIFIER_MESSAGE_CHARS = 4_000;
 /**
  * The rendering keeps at most this many characters: about 12,000 tokens, where pi lists
  * `typesafe/jev-latest` with a 64,000-token context window.
  */
-export const CLASSIFIER_CONVERSATION_CHARS = 48_000;
-
-/** True when a cut between `at - 1` and `at` would split a surrogate pair in two. */
-const splitsSurrogate = (text: string, at: number): boolean => {
-  const before = text.charCodeAt(at - 1);
-  const after = text.charCodeAt(at);
-  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
-};
-
-/** The first `maxChars` code units of `text`, one short when the cut would split a surrogate pair. */
-const cutHead = (text: string, maxChars: number): string =>
-  splitsSurrogate(text, maxChars) ? text.slice(0, maxChars - 1) : text.slice(0, maxChars);
-
-/** The last `maxChars` code units of `text`, one short when the cut would split a surrogate pair. */
-const cutTail = (text: string, maxChars: number): string => {
-  const start = Math.max(0, text.length - maxChars);
-  return splitsSurrogate(text, start) ? text.slice(start + 1) : text.slice(start);
-};
+const CLASSIFIER_CONVERSATION_CHARS = 48_000;
 
 const isText = (block: { type: string }): block is TextContent => block.type === "text";
 
@@ -62,12 +48,21 @@ const clipMessage = (message: Message): Message =>
   withContent(message, clipContent(message.content));
 
 /**
+ * Projected messages as text for a classifier entry's state. It is pi's own summarization
+ * rendering (`serializeConversation`): each message is labelled with its role, thinking is left
+ * out, and a tool result is cut at 2,000 characters. Two bounds keep the text inside the model's
+ * request budget: a message's text is cut at {@link CLASSIFIER_MESSAGE_CHARS}, and the rendering
+ * keeps only its last {@link CLASSIFIER_CONVERSATION_CHARS} characters.
+ */
+export const renderMessages = (messages: SessionContext["messages"]): string =>
+  cutTail(
+    serializeConversation(convertToLlm(messages).map(clipMessage)),
+    CLASSIFIER_CONVERSATION_CHARS,
+  );
+
+/**
  * The last `lastN` messages of a branch's leaf-path projection, as text for a classifier entry's
- * state. It is pi's own summarization rendering (`serializeConversation`): each message is labelled
- * with its role, thinking is left out, and a tool result is cut at 2,000 characters. Two bounds keep
- * the text inside the model's request budget: a message's text is cut at
- * {@link CLASSIFIER_MESSAGE_CHARS}, and the rendering keeps only its last
- * {@link CLASSIFIER_CONVERSATION_CHARS} characters.
+ * state: {@link renderMessages} over what `buildSessionContext` projects for the branch's leaf.
  */
 export const renderConversation = (
   entries: SessionEntry[],
@@ -75,12 +70,7 @@ export const renderConversation = (
   lastN: number,
 ): string => {
   const { messages } = buildSessionContext(entries, leafId);
-  const recent = messages.slice(Math.max(0, messages.length - lastN));
-
-  return cutTail(
-    serializeConversation(convertToLlm(recent).map(clipMessage)),
-    CLASSIFIER_CONVERSATION_CHARS,
-  );
+  return renderMessages(messages.slice(Math.max(0, messages.length - lastN)));
 };
 
 export interface ChoiceTable {

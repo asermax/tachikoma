@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 
-import { checkpointHasTangent, getLeafId } from "../../agent/session-tree.ts";
+import { checkpointHasTangent, enumerateEntries, getLeafId } from "../../agent/session-tree.ts";
 import { provideContext } from "../../agent/system-prompt-section.ts";
 import type { Delivery } from "../../channels/types.ts";
 import type { DecisionHeader, InboundMessage } from "../../domain/message.ts";
@@ -290,8 +290,8 @@ export default defineExtension<BoundaryConfig>({
           checkpointActive: trunk.checkpointId != null,
           // The live branch as the session holds it, for a classifier entry's conversation.
           liveBranch: {
-            entries: trunk.session.sessionManager.getEntries(),
-            leafId: trunk.session.sessionManager.getLeafId(),
+            entries: enumerateEntries(trunk.session),
+            leafId: getLeafId(trunk.session),
           },
         },
       );

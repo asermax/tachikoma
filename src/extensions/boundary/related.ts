@@ -3,6 +3,7 @@ import { type Static, Type } from "typebox";
 
 import { type JobShapes, jobFailureBindings } from "../../agent/classifier-jobs.ts";
 import { choiceTable } from "../../agent/classifier-questions.ts";
+import { cutHead } from "../../agent/sanitize.ts";
 import { appendInContextEntry, getEntry } from "../../agent/session-tree.ts";
 import type { SideRunner } from "../../agent/side-run.ts";
 import type { Logger } from "../../log.ts";
@@ -74,19 +75,11 @@ const NO_MATCH_DESCRIPTION =
 /**
  * The classifier question's bounds. Branch summaries are uncapped prose and a trunk holds as many
  * branches as the day produced, while the request has a budget: an option carries the opening of
- * its summary, which states the topic a match needs, and only the most recent branches are offered.
+ * its summary — the first {@link SUMMARY_CHARS} characters, cut where no surrogate pair is split —
+ * which states the topic a match needs, and only the most recent branches are offered.
  */
 const SUMMARY_CHARS = 500;
 const MAX_BRANCHES = 50;
-
-/**
- * The opening of a summary, at most {@link SUMMARY_CHARS} characters. A cut that would split a
- * surrogate pair in two moves past the whole character, as the classifier questions' own bounds do.
- */
-const summaryOpening = (summary: string): string => {
-  const kept = summary.slice(0, SUMMARY_CHARS);
-  return /[\ud800-\udbff]$/u.test(kept) ? kept.slice(0, -1) : kept;
-};
 
 const renderRecords = (session: AgentSession, records: BranchRecord[]): string =>
   records
@@ -136,7 +129,7 @@ export const findRelatedBranch = async (
           NO_MATCH_DESCRIPTION,
           args.branchRecords.slice(-MAX_BRANCHES).map((record) => ({
             name: record.branchId,
-            description: summaryOpening(summaryTextOf(args.session, record)),
+            description: cutHead(summaryTextOf(args.session, record), SUMMARY_CHARS),
           })),
         );
 

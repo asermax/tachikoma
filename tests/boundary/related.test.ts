@@ -1,19 +1,12 @@
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
+import { describe, expect, it, type Mock, vi } from "vitest";
 
 import {
-  type ChatJobEntry,
   type ClassificationJob,
   ClassificationJobError,
-  type ClassifierJobEntry,
-  type JobAttemptContext,
   type JobEntry,
-  type JobShapes,
-  runClassificationJob,
-  type UnusableJobEntry,
 } from "../../src/agent/classifier-jobs.ts";
-import type { ChoiceAnswer, ChoiceRequest, ClassifyOptions } from "../../src/agent/side-run.ts";
+import type { ClassifyOptions } from "../../src/agent/side-run.ts";
 import {
   BranchMatchSchema,
   findRelatedBranch,
@@ -22,77 +15,26 @@ import {
 } from "../../src/extensions/boundary/related.ts";
 import type { Logger } from "../../src/log.ts";
 import type { BranchRecord } from "../../src/sessions/trunk.ts";
+import {
+  type ChooseCall,
+  callAt,
+  chatEntry,
+  choiceAnswer,
+  jevEntry,
+  type LogLine,
+  type Procedure,
+  roleEntry,
+  runnerOver,
+  TAKES_NO_LEVEL_REASON,
+  unusableEntry,
+} from "../agent/helpers.ts";
 
 // The matcher's logger, and the fake side runner's with it: the side runner logs a job's lines on
 // the extension's own logger, so a case reads both from one place.
 const fakeLogMocks = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-const fakeLog = Object.assign(fakeLogMocks, { child: () => fakeLog }) as unknown as Logger;
+const fakeLog = fakeLogMocks as unknown as Logger;
 
 // --- The fake side runner (a structural fake: no provider, no network) ---
-
-/** vitest's `Procedure`, the type a bare `vi.fn()` mocks. The package root does not export it by name. */
-type Procedure = NonNullable<ReturnType<MockInstance["getMockImplementation"]>>;
-
-/** The classifier role's own chat entry — a job's whole list when no list is written for it. */
-const roleEntry: ChatJobEntry = {
-  kind: "chat",
-  source: "role",
-  ref: "zai/glm-5.4:low",
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-  thinkingLevel: "low",
-};
-
-/** A chat entry written under `[classification]`. */
-const chatEntry = (ref: string): ChatJobEntry => ({
-  kind: "chat",
-  source: "list",
-  ref,
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-});
-
-/** A classifier-type entry: TypeSafe's Jev, a pi classifier model. */
-const jevEntry: ClassifierJobEntry = {
-  kind: "classifier",
-  source: "list",
-  ref: "typesafe/jev-latest",
-  model: {
-    provider: "typesafe",
-    id: "jev-latest",
-    type: "classifier",
-  } as unknown as ClassifierModel<ClassifierApi>,
-};
-
-/** A reference that cannot resolve; it keeps its position and fails every call without making one. */
-const unusableEntry = (ref: string, reason: string): UnusableJobEntry => ({
-  kind: "unusable",
-  source: "list",
-  ref,
-  reason,
-});
-
-/** A classifier entry's answer: `name` is its top pick, chosen with `probability`. */
-const choice = (name: string, probability = 0.9): ChoiceAnswer => ({
-  choice: name,
-  probabilities: { "no-match": 1 - probability, [name]: probability },
-  confidence: probability,
-});
-
-/**
- * A fake `runJob` over the job's entries: the real fallback runner, on the extension's logger. The
- * implementation is generic and the mock stays loosely typed on purpose, or it could not stand in
- * for the side runner's own `runJob`.
- */
-const runnerOver = (entries: readonly JobEntry[]) =>
-  vi
-    .fn()
-    .mockImplementation(
-      <T>(
-        job: ClassificationJob,
-        shapes: JobShapes<T>,
-        options: { signal?: AbortSignal } = {},
-      ): Promise<T> =>
-        runClassificationJob(job, entries, shapes, { log: fakeLog, signal: options.signal }),
-    );
 
 /**
  * A fake side runner: `classify` and `choose` as the case scripts them, and a `runJob` over
@@ -108,23 +50,12 @@ const makeSide = (
 } => ({
   classify: overrides.classify ?? vi.fn(),
   choose: overrides.choose ?? vi.fn(),
-  runJob: runnerOver(entries),
+  runJob: runnerOver(fakeLog, entries),
 });
 
 /** What the cases read of the matcher's calls to the fake side runner, one type per method. */
 type ClassifyCall = [options: ClassifyOptions<typeof BranchMatchSchema>];
-type ChooseCall = [entry: ClassifierJobEntry, request: ChoiceRequest, context: JobAttemptContext];
 type RunJobCall = [job: ClassificationJob, shapes: { chat: unknown; classifier: unknown }];
-/** An error line as the cases read it: its bindings, then its message. */
-type ErrorLine = [bindings: Record<string, unknown>, message: string];
-
-/** The n-th call a mock received, as the case reads it; the case fails when there is no such call. */
-const callAt = <Call>(mock: Mock<Procedure>, call = 0): Call => {
-  const args = mock.mock.calls[call];
-  if (args == null)
-    throw new Error(`expected a call ${call + 1}; the mock has ${mock.mock.calls.length}`);
-  return args as Call;
-};
 
 /** A collapsed topic branch. */
 const record = (branchId: string, summaryEntryId: string): BranchRecord => ({
@@ -242,7 +173,9 @@ describe("findRelatedBranch", () => {
   // an entry answers through the chat shape or through the classifier shape by its type.
   describe("the relatedBranch job", () => {
     it("a classifier entry's pick returns that branch", async () => {
-      const side = makeSide({ choose: vi.fn().mockResolvedValue(choice("topic-2")) }, [jevEntry]);
+      const side = makeSide({ choose: vi.fn().mockResolvedValue(choiceAnswer("topic-2")) }, [
+        jevEntry,
+      ]);
 
       const result = await findRelatedBranch(
         { side, log: fakeLog },
@@ -288,7 +221,7 @@ describe("findRelatedBranch", () => {
 
     it("no-match returns null", async () => {
       // A chat entry waits behind the classifier one: a failure would hand the call to it.
-      const side = makeSide({ choose: vi.fn().mockResolvedValue(choice("no-match", 0.95)) }, [
+      const side = makeSide({ choose: vi.fn().mockResolvedValue(choiceAnswer("no-match", 0.95)) }, [
         jevEntry,
         roleEntry,
       ]);
@@ -309,7 +242,7 @@ describe("findRelatedBranch", () => {
 
     it("a key that was not offered returns null", async () => {
       // An option the question never offered: the id of no record, and not "no-match".
-      const side = makeSide({ choose: vi.fn().mockResolvedValue(choice("topic-99")) }, [
+      const side = makeSide({ choose: vi.fn().mockResolvedValue(choiceAnswer("topic-99")) }, [
         jevEntry,
         roleEntry,
       ]);
@@ -338,7 +271,9 @@ describe("findRelatedBranch", () => {
       const session = sessionWith(
         Object.fromEntries(many.map((branch) => [branch.summaryEntryId, longSummary(branch)])),
       );
-      const side = makeSide({ choose: vi.fn().mockResolvedValue(choice("no-match")) }, [jevEntry]);
+      const side = makeSide({ choose: vi.fn().mockResolvedValue(choiceAnswer("no-match")) }, [
+        jevEntry,
+      ]);
 
       await findRelatedBranch(
         { side, log: fakeLog },
@@ -367,7 +302,9 @@ describe("findRelatedBranch", () => {
       const inside = `${"a".repeat(498)}😀${"b".repeat(20)}`;
       const pair = [record("topic-1", "sum-1"), record("topic-2", "sum-2")];
       const session = sessionWith({ "sum-1": straddling, "sum-2": inside });
-      const side = makeSide({ choose: vi.fn().mockResolvedValue(choice("no-match")) }, [jevEntry]);
+      const side = makeSide({ choose: vi.fn().mockResolvedValue(choiceAnswer("no-match")) }, [
+        jevEntry,
+      ]);
 
       await findRelatedBranch(
         { side, log: fakeLog },
@@ -443,10 +380,7 @@ describe("findRelatedBranch", () => {
           classify: vi.fn().mockRejectedValue(unparseable),
         },
         [
-          unusableEntry(
-            "typesafe/jev-latest:low",
-            'classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-          ),
+          unusableEntry("typesafe/jev-latest:low", TAKES_NO_LEVEL_REASON),
           jevEntry,
           chatEntry("zai/glm-5.4"),
         ],
@@ -462,17 +396,13 @@ describe("findRelatedBranch", () => {
       expect(side.classify).toHaveBeenCalledTimes(1);
 
       // The runner writes no line when every entry fails, so the matcher's is the only error line.
-      const [bindings, line] = callAt<ErrorLine>(fakeLogMocks.error);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.error);
       expect(fakeLogMocks.error).toHaveBeenCalledTimes(1);
       expect(line).toBe("related-branch match failed — injecting no pointer");
 
       // It names each failed entry with its reference and reason.
       expect(bindings.failed).toEqual([
-        {
-          ref: "typesafe/jev-latest:low",
-          reason:
-            'unusable entry: classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-        },
+        { ref: "typesafe/jev-latest:low", reason: `unusable entry: ${TAKES_NO_LEVEL_REASON}` },
         {
           ref: "typesafe/jev-latest",
           reason: "provider error: Provider is not configured: typesafe",

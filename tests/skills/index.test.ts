@@ -3,16 +3,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  type ChatJobEntry,
-  type ClassificationJob,
-  type JobShapes,
-  runClassificationJob,
-} from "../../src/agent/classifier-jobs.ts";
+import type { ClassificationJob } from "../../src/agent/classifier-jobs.ts";
 import type {
   AgentExtensionFactory,
   AppContext,
@@ -22,23 +16,7 @@ import type {
 import skills from "../../src/extensions/skills/index.ts";
 import { SKILLS_USAGE } from "../../src/extensions/skills/usage.ts";
 import { builtinSkillsDir } from "../../src/util/builtin-skills.ts";
-
-/** The classifier role's own chat entry: the skill-selection job's whole list when none is written. */
-const roleEntry: ChatJobEntry = {
-  kind: "chat",
-  source: "role",
-  ref: "zai/glm-5.4:low",
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-  thinkingLevel: "low",
-};
-
-/** The n-th call a mock received, as the case reads it; the case fails when there is no such call. */
-const callAt = <Call>(mock: { mock: { calls: unknown[][] } }, call = 0): Call => {
-  const args = mock.mock.calls[call];
-  if (args == null)
-    throw new Error(`expected a call ${call + 1}; the mock has ${mock.mock.calls.length}`);
-  return args as Call;
-};
+import { callAt, roleEntry, runnerOver } from "../agent/helpers.ts";
 
 // The two bundled guides, read once for the guide-content tests below (disjoint files —
 // read concurrently).
@@ -85,17 +63,7 @@ const setup = async (
   const classify = vi.fn().mockResolvedValue({ skills: [] });
   // The skill-selection job's fake runner is the real fallback runner over the classifier role's
   // own entry, on the extension's logger: a turn runs the chat shape, so `classify` is what answers.
-  const runJob = vi.fn().mockImplementation(
-    <T>(
-      job: ClassificationJob,
-      shapes: JobShapes<T>,
-      options: { signal?: AbortSignal } = {},
-    ): Promise<T> =>
-      runClassificationJob(job, [roleEntry], shapes, {
-        log: { debug: log.debug, warn: log.warn },
-        signal: options.signal,
-      }),
-  );
+  const runJob = runnerOver(log, [roleEntry]);
 
   const app = {
     extensionConfig: config,

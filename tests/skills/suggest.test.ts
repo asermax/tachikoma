@@ -1,20 +1,13 @@
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
-import { beforeEach, describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
+import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 
 import {
-  type ChatJobEntry,
   type ClassificationJob,
   ClassificationJobError,
-  type ClassifierJobEntry,
-  type JobAttemptContext,
   type JobEntry,
   JobReplyError,
-  type JobShapes,
-  runClassificationJob,
-  type UnusableJobEntry,
 } from "../../src/agent/classifier-jobs.ts";
-import type { ChoiceAnswer, ChoiceRequest, ClassifyOptions } from "../../src/agent/side-run.ts";
+import type { ClassifyOptions } from "../../src/agent/side-run.ts";
 import { parseWithSchema } from "../../src/config/parse.ts";
 import {
   registerSkillSuggestion,
@@ -23,6 +16,19 @@ import {
   type SkillSuggestionDeps,
 } from "../../src/extensions/skills/suggest.ts";
 import type { Logger } from "../../src/log.ts";
+import {
+  type ChooseCall,
+  callAt,
+  chatEntry,
+  choiceAnswer,
+  jevEntry,
+  type LogLine,
+  type Procedure,
+  roleEntry,
+  runnerOver,
+  TAKES_NO_LEVEL_REASON,
+  unusableEntry,
+} from "../agent/helpers.ts";
 
 // The handler's logger, and the fake side runner's with it: the side runner logs a job's lines on
 // the extension's own logger, so a case reads both from one place.
@@ -35,93 +41,13 @@ beforeEach(() => {
 
 // --- The fake side runner (a structural fake: no provider, no network) ---
 
-/** vitest's `Procedure`, the type a bare `vi.fn()` mocks. The package root does not export it by name. */
-type Procedure = NonNullable<ReturnType<MockInstance["getMockImplementation"]>>;
-
-/** The classifier role's own chat entry — a job's whole list when no list is written for it. */
-const roleEntry: ChatJobEntry = {
-  kind: "chat",
-  source: "role",
-  ref: "zai/glm-5.4:low",
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-  thinkingLevel: "low",
-};
-
-/** A chat entry written under `[classification]`. */
-const chatEntry = (ref: string): ChatJobEntry => ({
-  kind: "chat",
-  source: "list",
-  ref,
-  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
-});
-
-/** A classifier-type entry: TypeSafe's Jev, a pi classifier model. */
-const jevEntry: ClassifierJobEntry = {
-  kind: "classifier",
-  source: "list",
-  ref: "typesafe/jev-latest",
-  model: {
-    provider: "typesafe",
-    id: "jev-latest",
-    type: "classifier",
-  } as unknown as ClassifierModel<ClassifierApi>,
-};
-
-/** A reference that cannot resolve; it keeps its position and fails every call without making one. */
-const unusableEntry = (ref: string, reason: string): UnusableJobEntry => ({
-  kind: "unusable",
-  source: "list",
-  ref,
-  reason,
-});
-
-/** A classifier entry's answer: `name` is its top pick, chosen with `probability`. */
-const choice = (name: string, probability = 0.9): ChoiceAnswer => ({
-  choice: name,
-  probabilities: { none: 1 - probability, [name]: probability },
-  confidence: probability,
-});
-
-/**
- * A fake `runJob` over the job's entries. It is the real fallback runner, handed the handler's own
- * logger as the side runner hands it a job's, so the call site sees the order, `isLast`, the signal
- * and the all-failed error exactly as it does in production.
- *
- * The implementation is generic and the mock stays loosely typed on purpose: a `vi.fn()` around a
- * generic function loses the type parameter in its call signature, and would no longer stand in
- * for the side runner's own `runJob`.
- */
-const runnerOver = (entries: readonly JobEntry[]) =>
-  vi
-    .fn()
-    .mockImplementation(
-      <T>(
-        job: ClassificationJob,
-        shapes: JobShapes<T>,
-        options: { signal?: AbortSignal } = {},
-      ): Promise<T> =>
-        runClassificationJob(job, entries, shapes, { log: fakeLog, signal: options.signal }),
-    );
-
 /** What the cases read of the handler's calls to the fake side runner, one type per method. */
 type ClassifyCall = [options: ClassifyOptions<typeof SkillSelectionSchema>];
-type ChooseCall = [entry: ClassifierJobEntry, request: ChoiceRequest, context: JobAttemptContext];
 type RunJobCall = [
   job: ClassificationJob,
   shapes: { chat: unknown; classifier: unknown },
   options: { signal?: AbortSignal },
 ];
-
-/** A warn line as the cases read it: its bindings, then its message. */
-type WarnLine = [bindings: Record<string, unknown>, message: string];
-
-/** The n-th call a mock received, as the case reads it; the case fails when there is no such call. */
-const callAt = <Call>(mock: Mock<Procedure>, call = 0): Call => {
-  const args = mock.mock.calls[call];
-  if (args == null)
-    throw new Error(`expected a call ${call + 1}; the mock has ${mock.mock.calls.length}`);
-  return args as Call;
-};
 
 const makeSkill = (
   name: string,
@@ -185,7 +111,7 @@ const register = (
 
   const classify = overrides.classifier?.classify ?? vi.fn();
   const choose = overrides.classifier?.choose ?? vi.fn();
-  const runJob = runnerOver(entries);
+  const runJob = runnerOver(fakeLog, entries);
   const status = overrides.status ?? vi.fn<(text: string) => void>();
   // Default fake so the existing fake `filePath` fixtures work without the real filesystem;
   // tests that care about the body or read failures override it.
@@ -694,7 +620,7 @@ describe("registerSkillSuggestion", () => {
   describe("the skillSelection job", () => {
     it("a classifier entry's pick is injected like a chat selection", async () => {
       const pdf = makeSkill("pdf-tools", "Work with PDFs");
-      const choose = vi.fn().mockResolvedValue(choice("pdf-tools"));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("pdf-tools"));
       const { handler, classify } = register({ classifier: { choose } }, [jevEntry]);
 
       // Turn 1: the full injection, on the same hidden message a chat selection produces.
@@ -728,7 +654,7 @@ describe("registerSkillSuggestion", () => {
 
     it("a classifier entry answering none injects nothing and no other entry is tried", async () => {
       const pdf = makeSkill("pdf-tools", "Work with PDFs");
-      const choose = vi.fn().mockResolvedValue(choice("none", 0.97));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("none", 0.97));
       // A chat entry waits behind the classifier one: a failure would hand the call to it.
       const { handler, classify } = register({ classifier: { choose } }, [jevEntry, roleEntry]);
 
@@ -750,7 +676,7 @@ describe("registerSkillSuggestion", () => {
       const pdf = makeSkill("pdf-tools", "Work with PDFs");
       // A skill the model may not invoke is left out of the question, so its name is never offered.
       const secret = makeSkill("secret", "Hidden", { disableModelInvocation: true });
-      const choose = vi.fn().mockResolvedValue(choice("secret"));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("secret"));
       const { handler, classify } = register({ classifier: { choose } }, [jevEntry, roleEntry]);
 
       const result = await handler(event("do something", [pdf, secret]), emptyCtx());
@@ -773,8 +699,8 @@ describe("registerSkillSuggestion", () => {
       const none = makeSkill("none", "Do nothing in particular");
       const choose = vi
         .fn()
-        .mockResolvedValueOnce(choice("_none", 0.97))
-        .mockResolvedValueOnce(choice("none"));
+        .mockResolvedValueOnce(choiceAnswer("_none", 0.97))
+        .mockResolvedValueOnce(choiceAnswer("none"));
       const { handler, classify } = register({ classifier: { choose } }, [jevEntry, roleEntry]);
 
       // Turn 1: "no skill" selects nothing — the skill of that name is not loaded by mistake.
@@ -802,7 +728,7 @@ describe("registerSkillSuggestion", () => {
       const pdf = makeSkill("pdf-tools", "Work with PDFs");
       const csv = makeSkill("csv-tools", "Work with CSVs");
       const secret = makeSkill("secret", "Hidden", { disableModelInvocation: true });
-      const choose = vi.fn().mockResolvedValue(choice("none"));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("none"));
       const { handler } = register({ classifier: { choose } }, [jevEntry]);
 
       await handler(
@@ -838,7 +764,7 @@ describe("registerSkillSuggestion", () => {
     it("the first message turns into the chat prompt's first-message note", async () => {
       const pdf = makeSkill("pdf-tools", "Work with PDFs");
 
-      const choose = vi.fn().mockResolvedValue(choice("none"));
+      const choose = vi.fn().mockResolvedValue(choiceAnswer("none"));
       await register({ classifier: { choose } }, [jevEntry]).handler(
         event("merge pdfs", [pdf]),
         emptyCtx(),
@@ -949,10 +875,7 @@ describe("registerSkillSuggestion", () => {
       // What the real `classify` throws for a reply that came back blank.
       const classify = vi.fn().mockRejectedValue(new JobReplyError("empty reply"));
       const { handler } = register({ classifier: { classify, choose } }, [
-        unusableEntry(
-          "typesafe/jev-latest:low",
-          'classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-        ),
+        unusableEntry("typesafe/jev-latest:low", TAKES_NO_LEVEL_REASON),
         jevEntry,
         chatEntry("zai/glm-5.4"),
       ]);
@@ -967,18 +890,14 @@ describe("registerSkillSuggestion", () => {
       expect(classify).toHaveBeenCalledTimes(1);
 
       // The runner writes no line when every entry fails, so the handler's is the only warn line.
-      const [bindings, line] = callAt<WarnLine>(fakeLogMocks.warn);
+      const [bindings, line] = callAt<LogLine>(fakeLogMocks.warn);
       expect(fakeLogMocks.warn).toHaveBeenCalledTimes(1);
       expect(line).toBe("proactive skill selection failed — skipping injection");
 
       // It names each failed entry with its reference and reason.
       const failed: unknown = bindings.failed;
       expect(failed).toEqual([
-        {
-          ref: "typesafe/jev-latest:low",
-          reason:
-            'unusable entry: classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
-        },
+        { ref: "typesafe/jev-latest:low", reason: `unusable entry: ${TAKES_NO_LEVEL_REASON}` },
         {
           ref: "typesafe/jev-latest",
           reason: "provider error: System One API error (401): unauthorized",
@@ -993,7 +912,7 @@ describe("registerSkillSuggestion", () => {
       expect(err.job).toBe("skillSelection");
       expect(err.message).toBe(
         'classification job "skillSelection" failed on every entry: ' +
-          'typesafe/jev-latest:low — unusable entry: classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix; ' +
+          `typesafe/jev-latest:low — unusable entry: ${TAKES_NO_LEVEL_REASON}; ` +
           "typesafe/jev-latest — provider error: System One API error (401): unauthorized; " +
           "zai/glm-5.4 — empty reply",
       );
@@ -1073,7 +992,7 @@ describe("registerSkillSuggestion", () => {
             });
           })
           .mockResolvedValue({ skills: [] });
-        const choose = vi.fn().mockResolvedValue(choice("pdf-tools"));
+        const choose = vi.fn().mockResolvedValue(choiceAnswer("pdf-tools"));
         const { handler } = register({ classifier: { classify, choose } }, [
           chatEntry("zai/glm-5.4:low"),
           jevEntry,

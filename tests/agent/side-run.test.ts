@@ -9,7 +9,6 @@ import type { AgentSession, ModelRegistry } from "@earendil-works/pi-coding-agen
 import { Type } from "typebox";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  type ChatJobEntry,
   type ClassifierJobEntry,
   ClassifierJobs,
   JobReplyError,
@@ -26,6 +25,7 @@ import {
 import { ConfigError } from "../../src/config/parse.ts";
 import type { ThinkingLevel } from "../../src/config/schema.ts";
 import type { Logger } from "../../src/log.ts";
+import { callAt, chatEntry, jevEntry, rejectionOf } from "./helpers.ts";
 
 const completeSimpleMock = vi.fn();
 
@@ -62,12 +62,11 @@ interface CompletionContext {
   messages: { content: { text: string }[] }[];
 }
 
-/** The n-th call the mocked `completeSimple` received: its model, context and options. */
-const completeCall = (call = 0): [unknown, CompletionContext, unknown] => {
-  const args = completeSimpleMock.mock.calls[call];
-  if (args == null) throw new Error(`completeSimple was not called a ${call + 1}th time`);
-  return args as [unknown, CompletionContext, unknown];
-};
+/** A call the mocked `completeSimple` received: its model, context and options. */
+type CompleteCall = [unknown, CompletionContext, unknown];
+
+/** The n-th call the mocked `completeSimple` received. */
+const completeCall = (call = 0): CompleteCall => callAt<CompleteCall>(completeSimpleMock, call);
 
 /** The text of the only user message in the n-th call. */
 const userTextOf = (call = 0): string => {
@@ -133,16 +132,6 @@ const makeManager = (
   return { manager, resolve, apiKeyFor, open, getDefaultThinkingLevel, classify, jobResolver };
 };
 
-/** The error `promise` rejects with; the case fails when it resolves instead. */
-const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> => {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected the call to reject");
-};
-
 const GRANT_SESSION_TOOLS = [
   { name: "read" },
   { name: "grep" },
@@ -155,30 +144,6 @@ const GRANT_SESSION_TOOLS = [
 
 const glm = { provider: "zai", id: "glm-5.4" };
 const claude = { provider: "anthropic", id: "claude-opus-4-5" };
-
-/** A classification job's chat entry: a model from pi's catalog, with the level its reference wrote. */
-const chatEntry = (
-  model: { provider: string; id: string },
-  thinkingLevel?: ThinkingLevel,
-): ChatJobEntry => ({
-  kind: "chat",
-  source: "list",
-  ref: `${model.provider}/${model.id}${thinkingLevel != null ? `:${thinkingLevel}` : ""}`,
-  model: model as unknown as ChatJobEntry["model"],
-  ...(thinkingLevel != null ? { thinkingLevel } : {}),
-});
-
-/** A classification job's classifier-type entry. */
-const jevEntry: ClassifierJobEntry = {
-  kind: "classifier",
-  source: "list",
-  ref: "typesafe/jev-latest",
-  model: {
-    provider: "typesafe",
-    id: "jev-latest",
-    type: "classifier",
-  } as unknown as ClassifierJobEntry["model"],
-};
 
 const CHOICE_ANSWER: ClassifierChoiceAnswer = {
   type: "choice",
@@ -206,14 +171,12 @@ const CHOICE_REQUEST: ChoiceRequest = {
   },
 };
 
-/** What the n-th call reached pi's `classify` as: the model, the context and the options. */
+/** What a call reached pi's `classify` as: the model, the context and the options. */
 type ClassifyCall = [ClassifierJobEntry["model"], ClassifierContext, ClassifierOptions];
 
-const classifyCall = (classify: ReturnType<typeof vi.fn>, call = 0): ClassifyCall => {
-  const args = classify.mock.calls[call];
-  if (args == null) throw new Error(`pi's classify was not called a ${call + 1}th time`);
-  return args as ClassifyCall;
-};
+/** The n-th call that reached pi's `classify`. */
+const classifyCall = (classify: ReturnType<typeof vi.fn>, call = 0): ClassifyCall =>
+  callAt<ClassifyCall>(classify, call);
 
 /** A fake in-memory session exposing the source-agnostic primitives the grant path leans on. */
 const makeGrantSession = (messages: AssistantMessage[] = []) => {
@@ -795,7 +758,7 @@ describe("SideRunner.classify", () => {
       system: "s",
       user: "u",
       schema,
-      entry: chatEntry(glm),
+      entry: chatEntry("zai/glm-5.4"),
       retry: false,
     });
 
@@ -814,7 +777,13 @@ describe("SideRunner.classify", () => {
     const runner = new SideRunner(manager, makeLogger());
 
     expect(
-      await runner.classify({ system: "s", user: "u", schema, entry: chatEntry(glm), retry: true }),
+      await runner.classify({
+        system: "s",
+        user: "u",
+        schema,
+        entry: chatEntry("zai/glm-5.4"),
+        retry: true,
+      }),
     ).toEqual({ label: "last" });
     expect(completeSimpleMock).toHaveBeenCalledTimes(2);
     expect(userTextOf(1)).toContain("output ONLY the JSON object");
@@ -839,7 +808,7 @@ describe("SideRunner.classify", () => {
 
     const error = await rejectionOf(rejection);
     expect(error).toBeInstanceOf(JobReplyError);
-    expect(error).toMatchObject({ reason: "empty reply", message: "empty reply" });
+    expect(error).toMatchObject({ message: "empty reply" });
     // A blank reply is a failure like any other: still retried by default.
     expect(completeSimpleMock).toHaveBeenCalledTimes(2);
     expect(log.debug).toHaveBeenCalledWith(
@@ -860,7 +829,7 @@ describe("SideRunner.classify", () => {
     });
     const runner = new SideRunner(manager, makeLogger());
 
-    await runner.classify({ system: "s", user: "u", schema, entry: chatEntry(glm, "low") });
+    await runner.classify({ system: "s", user: "u", schema, entry: chatEntry("zai/glm-5.4:low") });
 
     const [model, , options] = completeCall();
     expect(model).toEqual(glm);
@@ -880,7 +849,7 @@ describe("SideRunner.classify", () => {
     const log = makeLogger();
     const runner = new SideRunner(makeManager().manager, log);
 
-    await runner.complete({ user: "u", entry: chatEntry(glm, "low") });
+    await runner.complete({ user: "u", entry: chatEntry("zai/glm-5.4:low") });
 
     // Through an entry there is no tier to name: every line carries the model alone.
     expect(log.debug).toHaveBeenCalledTimes(2);
@@ -902,7 +871,7 @@ describe("SideRunner.classify", () => {
     await rejectionOf(
       new SideRunner(makeManager().manager, failedLog).complete({
         user: "u",
-        entry: chatEntry(glm),
+        entry: chatEntry("zai/glm-5.4"),
       }),
     );
     expect(failedLog.warn).toHaveBeenCalledWith(
@@ -918,11 +887,47 @@ describe("SideRunner.classify", () => {
         system: "s",
         user: "u",
         schema,
-        entry: chatEntry(glm),
+        entry: chatEntry("zai/glm-5.4"),
       }),
     );
     expect(classifyLog.warn).toHaveBeenCalledWith(
       { err: expect.any(String) },
+      "classification failed after retry",
+    );
+
+    // Through a tier, each of the three lines names it beside what it names anyway.
+    completeSimpleMock.mockResolvedValue(assistantMessage("ok"));
+    const tierLog = makeLogger();
+    const tierRunner = new SideRunner(makeManager().manager, tierLog);
+
+    await tierRunner.complete({ user: "u" });
+
+    expect(tierLog.debug).toHaveBeenNthCalledWith(
+      1,
+      { tier: "processor", model: "anthropic/model-x" },
+      "side completion starting",
+    );
+    expect(tierLog.debug).toHaveBeenNthCalledWith(
+      2,
+      { tier: "processor", model: "anthropic/model-x", durationMs: expect.any(Number) },
+      "side completion finished",
+    );
+
+    completeSimpleMock.mockResolvedValue(
+      assistantMessage("", { stopReason: "error", errorMessage: "boom" }),
+    );
+    await rejectionOf(tierRunner.complete({ user: "u" }));
+
+    expect(tierLog.warn).toHaveBeenCalledWith(
+      { tier: "processor", model: "anthropic/model-x", stopReason: "error", errorMessage: "boom" },
+      "side completion failed",
+    );
+
+    completeSimpleMock.mockResolvedValue(assistantMessage("not json"));
+    await rejectionOf(tierRunner.classify({ system: "s", user: "u", schema }));
+
+    expect(tierLog.warn).toHaveBeenCalledWith(
+      { err: expect.any(String), tier: "classifier" },
       "classification failed after retry",
     );
   });
@@ -1083,8 +1088,8 @@ describe("SideRunner.runJob", () => {
   });
 
   it("resolves the job and runs its entries with the runner's log", async () => {
-    const first = chatEntry(glm, "low");
-    const second = chatEntry(claude);
+    const first = chatEntry("zai/glm-5.4:low");
+    const second = chatEntry("anthropic/claude-opus-4-5");
     const resolve = vi.fn<ClassifierJobs["resolve"]>(() => [first, second]);
     const { manager } = makeManager({ classifierJobs: { resolve } });
     const log = makeLogger();
@@ -1122,7 +1127,7 @@ describe("SideRunner.runJob", () => {
   });
 
   it("hands a signal to every attempt of the call", async () => {
-    const entries = [chatEntry(glm), chatEntry(claude)];
+    const entries = [chatEntry("zai/glm-5.4"), chatEntry("anthropic/claude-opus-4-5")];
     const { manager } = makeManager({ classifierJobs: { resolve: () => entries } });
     const runner = new SideRunner(manager, makeLogger());
     // The first entry fails on the first call, so that call runs both attempts.
@@ -1225,8 +1230,8 @@ describe("SideRunner.runJob", () => {
         "schema mismatch: Invalid classification output: /: must have required properties label",
     },
   ])("$reply fails the entry and the next one handles the call", async ({ text, reason }) => {
-    const first = chatEntry(glm, "low");
-    const second = chatEntry(claude);
+    const first = chatEntry("zai/glm-5.4:low");
+    const second = chatEntry("anthropic/claude-opus-4-5");
     const { manager } = makeManager({ classifierJobs: { resolve: () => [first, second] } });
     const log = makeLogger();
     const runner = new SideRunner(manager, log);
@@ -1286,7 +1291,7 @@ describe("SideRunner.runJob", () => {
     "a classifier call that $outcome fails the entry and the chat entry behind it handles the call",
     async ({ result, reason }) => {
       const { manager, classify } = makeManager({
-        classifierJobs: { resolve: () => [jevEntry, chatEntry(glm, "low")] },
+        classifierJobs: { resolve: () => [jevEntry, chatEntry("zai/glm-5.4:low")] },
       });
       const log = makeLogger();
       const runner = new SideRunner(manager, log);

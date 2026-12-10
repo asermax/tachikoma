@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { type JobShapes, jobFailureBindings } from "../../agent/classifier-jobs.ts";
-import { choiceTable, renderConversation } from "../../agent/classifier-questions.ts";
+import { choiceTable, renderMessages } from "../../agent/classifier-questions.ts";
 import type { SideRunner } from "../../agent/side-run.ts";
 import { readSkillBody, readSkillFile } from "../../agent/skill-body.ts";
 import type { Logger } from "../../log.ts";
@@ -198,11 +198,10 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
 
       // The standalone resolver mirrors the SessionManager instance method
       // (buildSessionContext(getEntries(), leafId)); ReadonlySessionManager exposes both inputs.
-      const entries = ctx.sessionManager.getEntries();
-      const leafId = ctx.sessionManager.getLeafId();
-      const resolved = buildSessionContext(entries, leafId);
-      const conversation = serializeConversation(
-        convertToLlm(resolved.messages.slice(-RECENT_MESSAGES)),
+      // The branch is projected once: each call shape renders the messages it asks for.
+      const { messages } = buildSessionContext(
+        ctx.sessionManager.getEntries(),
+        ctx.sessionManager.getLeafId(),
       );
       const latestMessage = event.prompt;
 
@@ -210,11 +209,15 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
       // already-injected skill that's relevant again can be re-anchored with a reminder rather than
       // silently dropped.
       const shapes: JobShapes<SkillSelection> = {
-        // A chat entry answers the chat prompt above, through `classify`.
+        // A chat entry answers the chat prompt above: the recent messages, unbounded, through
+        // `classify`.
         chat: (entry, context) =>
           classifier.classify({
             system: `${SYSTEM}\n\n<available-skills>\n${renderCatalog(invocable)}\n</available-skills>`,
-            user: renderInput(conversation, latestMessage),
+            user: renderInput(
+              serializeConversation(convertToLlm(messages.slice(-RECENT_MESSAGES))),
+              latestMessage,
+            ),
             schema: SkillSelectionSchema,
             entry,
             signal: context.signal,
@@ -223,7 +226,7 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
 
         // A classifier-type entry answers one choice question built from the same inputs.
         classifier: async (entry, context) => {
-          const recent = renderConversation(entries, leafId, CLASSIFIER_MESSAGES);
+          const recent = renderMessages(messages.slice(-CLASSIFIER_MESSAGES));
           const table = choiceTable(
             "none",
             NONE_DESCRIPTION,

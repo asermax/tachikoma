@@ -208,6 +208,13 @@ export const extractJson = (text: string): string => {
   return text.slice(start).trim();
 };
 
+/**
+ * The tier a completion's log lines name, and only when the call came through one: a job entry
+ * names its model itself.
+ */
+const tierBinding = (tier: ModelTier, entry: ChatJobEntry | undefined): { tier?: ModelTier } =>
+  entry == null ? { tier } : {};
+
 /** Side-channel LLM work outside the conversational session: classification and one-shot completions. */
 export class SideRunner {
   private readonly manager: AgentManager;
@@ -227,30 +234,7 @@ export class SideRunner {
     temperature,
     signal,
   }: CompleteOptions): Promise<string> {
-    // A job entry names its model and its level, as its list was resolved; any other call runs on
-    // its tier.
-    let model: Model<Api>;
-    let thinkingLevel: ThinkingLevel | undefined;
-    // The log lines name the tier a call came through — and only when one was used.
-    const origin: { tier?: ModelTier } = {};
-
-    if (entry != null) {
-      model = entry.model;
-      thinkingLevel = entry.thinkingLevel;
-    } else {
-      const resolved = this.manager.tiers.resolve(tier);
-      model = resolved.model;
-      thinkingLevel = resolved.thinkingLevel;
-      origin.tier = tier;
-
-      if (resolved.fromPiDefaults) {
-        this.log.debug(
-          { tier, model: `${model.provider}/${model.id}` },
-          "tier unset — using pi default model",
-        );
-      }
-    }
-
+    const { model, thinkingLevel, origin } = this.modelFor(tier, entry);
     const modelRef = `${model.provider}/${model.id}`;
 
     this.log.debug({ ...origin, model: modelRef }, "side completion starting");
@@ -310,6 +294,32 @@ export class SideRunner {
     );
 
     return textOf(result);
+  }
+
+  /**
+   * What a completion runs on, and the tier its log lines name. A job entry names its model and its
+   * level, as its list was resolved; any other call runs on its tier.
+   */
+  private modelFor(
+    tier: ModelTier,
+    entry: ChatJobEntry | undefined,
+  ): { model: Model<Api>; thinkingLevel: ThinkingLevel | undefined; origin: { tier?: ModelTier } } {
+    const origin = tierBinding(tier, entry);
+
+    if (entry != null) {
+      return { model: entry.model, thinkingLevel: entry.thinkingLevel, origin };
+    }
+
+    const resolved = this.manager.tiers.resolve(tier);
+
+    if (resolved.fromPiDefaults) {
+      this.log.debug(
+        { tier, model: `${resolved.model.provider}/${resolved.model.id}` },
+        "tier unset — using pi default model",
+      );
+    }
+
+    return { model: resolved.model, thinkingLevel: resolved.thinkingLevel, origin };
   }
 
   /**
@@ -483,7 +493,7 @@ export class SideRunner {
         this.log.warn(
           {
             err: retryError instanceof Error ? retryError.message : String(retryError),
-            ...(entry == null ? { tier } : {}),
+            ...tierBinding(tier, entry),
           },
           "classification failed after retry",
         );

@@ -263,25 +263,17 @@ const isDecision = (value: unknown): value is ShiftDecision =>
 
 /**
  * The strict read of a chat entry's reply. The first `{` to the last `}` is the JSON, so prose
- * around it is ignored. What is strict is the failure: a reply that is blank, is not JSON or names
- * no recognized decision throws a {@link JobReplyError}, and the runner hands the call to the next
- * entry. Nothing is read as `continue` here; that decision comes only from the fail-open path, once
- * every entry has failed.
+ * around it is ignored. What is strict is the failure, and the runner hands the call to the next
+ * entry on each: a reply that is blank or names no recognized decision throws a
+ * {@link JobReplyError}, and one that is not JSON throws the parser's own error, which the runner
+ * reports as `unparseable reply: …` as it does for any other call. Nothing is read as `continue`
+ * here; that decision comes only from the fail-open path, once every entry has failed.
  */
 const parseDecisionStrict = (text: string): ShiftDecision => {
   if (text.trim() === "") throw new JobReplyError("empty reply");
 
   // With no object to extract, the whole reply is left to the parser, which reports it.
-  const json = text.match(/\{[\s\S]*\}/)?.[0] ?? text;
-
-  let reply: unknown;
-  try {
-    reply = JSON.parse(json);
-  } catch (error) {
-    throw new JobReplyError(
-      `unparseable reply: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  const reply: unknown = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? text);
 
   const decision =
     typeof reply === "object" && reply != null
