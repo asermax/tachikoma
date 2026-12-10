@@ -1,8 +1,8 @@
 import type { ModelRegistry, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 
-import { ModelTiers, parseModelRef } from "../src/agent/models.ts";
-import type { Config } from "../src/config/schema.ts";
+import { effectiveThinkingLevel, ModelTiers, parseModelRef } from "../src/agent/models.ts";
+import type { Config, ThinkingLevel } from "../src/config/schema.ts";
 
 describe("parseModelRef", () => {
   it("parses provider and id", () => {
@@ -48,6 +48,24 @@ const fakeSettings = (defaults: { provider?: string; model?: string } = {}) =>
   }) as unknown as SettingsManager;
 
 const agentConfig = (overrides: Partial<Config["agent"]> = {}): Config["agent"] => overrides;
+
+describe("effectiveThinkingLevel", () => {
+  const settings = (defaultThinkingLevel: ThinkingLevel | undefined) => ({
+    getDefaultThinkingLevel: () => defaultThinkingLevel,
+  });
+
+  it("returns the suffix over the settings default", () => {
+    expect(effectiveThinkingLevel(settings("high"), "low")).toBe("low");
+  });
+
+  it("returns pi's default thinking level when there is no suffix", () => {
+    expect(effectiveThinkingLevel(settings("high"))).toBe("high");
+  });
+
+  it("returns undefined when there is neither a suffix nor a default", () => {
+    expect(effectiveThinkingLevel(settings(undefined))).toBeUndefined();
+  });
+});
 
 describe("ModelTiers", () => {
   it("resolves a configured role with its thinking suffix", () => {

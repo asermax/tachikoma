@@ -140,6 +140,8 @@ const createAgent = (initial: SessionEntry[]) => {
         resolve: () => ({ model: { provider: "anthropic", id: "claude" }, fromPiDefaults: false }),
       },
       apiKeyFor: vi.fn(async () => undefined),
+      // The side runner asks pi's settings for a default thinking level; this agent has none.
+      settingsManager: { getDefaultThinkingLevel: () => undefined },
     } as unknown as AgentManager,
     getSession: (file: string) => cache.get(file),
   };

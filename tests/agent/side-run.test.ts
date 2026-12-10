@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentManager } from "../../src/agent/manager.ts";
 import { extractJson, lastAssistantText, SideRunner } from "../../src/agent/side-run.ts";
 import { ConfigError } from "../../src/config/parse.ts";
+import type { ThinkingLevel } from "../../src/config/schema.ts";
 import type { Logger } from "../../src/log.ts";
 
 const completeSimpleMock = vi.fn();
@@ -34,17 +35,27 @@ const makeLogger = (): Logger => {
   return Object.assign(logger, { child: () => logger }) as unknown as Logger;
 };
 
+/** The provider options of the n-th call the mocked `completeSimple` received. */
+const providerOptions = (call = 0): unknown => completeSimpleMock.mock.calls[call]?.[2];
+
 interface ManagerStub {
   manager: AgentManager;
   resolve: ReturnType<typeof vi.fn>;
   apiKeyFor: ReturnType<typeof vi.fn>;
   open: ReturnType<typeof vi.fn>;
+  getDefaultThinkingLevel: ReturnType<typeof vi.fn>;
 }
 
 const makeManager = (
   overrides: {
-    resolve?: { model: { provider: string; id: string }; fromPiDefaults: boolean };
+    resolve?: {
+      model: { provider: string; id: string };
+      thinkingLevel?: ThinkingLevel;
+      fromPiDefaults: boolean;
+    };
     apiKey?: string | undefined;
+    /** pi's default thinking level; omitted when the settings hold none. */
+    defaultThinkingLevel?: ThinkingLevel;
     open?: ReturnType<typeof vi.fn>;
   } = {},
 ): ManagerStub => {
@@ -60,13 +71,16 @@ const makeManager = (
 
   const open = overrides.open ?? vi.fn();
 
+  const getDefaultThinkingLevel = vi.fn(() => overrides.defaultThinkingLevel);
+
   const manager = {
     tiers: { resolve },
     apiKeyFor,
     open,
+    settingsManager: { getDefaultThinkingLevel },
   } as unknown as AgentManager;
 
-  return { manager, resolve, apiKeyFor, open };
+  return { manager, resolve, apiKeyFor, open, getDefaultThinkingLevel };
 };
 
 const GRANT_SESSION_TOOLS = [
@@ -188,6 +202,49 @@ describe("SideRunner.complete", () => {
       temperature: 0.2,
       signal: controller.signal,
     });
+  });
+
+  it("passes the tier's suffix as the reasoning level", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("ok"));
+
+    // A default is set too: the suffix wins over it.
+    const { manager } = makeManager({
+      resolve: {
+        model: { provider: "zai", id: "glm-5.4" },
+        thinkingLevel: "low",
+        fromPiDefaults: false,
+      },
+      defaultThinkingLevel: "high",
+    });
+    const runner = new SideRunner(manager, makeLogger());
+
+    await runner.complete({ user: "u", tier: "classifier" });
+
+    expect(providerOptions()).toEqual({ reasoning: "low" });
+  });
+
+  it("passes pi's default thinking level when the tier has no suffix", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("ok"));
+
+    const { manager } = makeManager({ defaultThinkingLevel: "high" });
+    const runner = new SideRunner(manager, makeLogger());
+
+    await runner.complete({ user: "u" });
+
+    expect(providerOptions()).toEqual({ reasoning: "high" });
+  });
+
+  it("sets no reasoning option when there is no suffix and no default", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("ok"));
+
+    const { manager } = makeManager({ apiKey: "secret-key" });
+    const runner = new SideRunner(manager, makeLogger());
+
+    await runner.complete({ user: "u" });
+
+    const options = providerOptions();
+    expect(options).toEqual({ apiKey: "secret-key" });
+    expect(options).not.toHaveProperty("reasoning");
   });
 
   it("logs a debug line when the tier falls back to a pi default", async () => {
@@ -579,6 +636,27 @@ describe("SideRunner.classify", () => {
     await runner.classify({ system: "s", user: "u", schema });
 
     expect(completeSimpleMock.mock.calls[0][2]).toMatchObject({ maxTokens: 256, temperature: 0 });
+  });
+
+  it("classify forwards the level of its tier", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage('{"label":"a"}'));
+
+    const { manager } = makeManager({
+      resolve: {
+        model: { provider: "anthropic", id: "model-x" },
+        thinkingLevel: "low",
+        fromPiDefaults: false,
+      },
+    });
+    const runner = new SideRunner(manager, makeLogger());
+
+    await runner.classify({ system: "s", user: "u", schema });
+
+    expect(providerOptions()).toEqual({
+      maxTokens: 256,
+      temperature: 0,
+      reasoning: "low",
+    });
   });
 
   it("forwards an abort signal and skips the retry once already aborted", async () => {

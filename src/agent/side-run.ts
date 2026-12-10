@@ -1,4 +1,4 @@
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
@@ -7,7 +7,7 @@ import { parseWithSchema } from "../config/parse.ts";
 import type { Logger } from "../log.ts";
 import { disposeSessionQuietly } from "./dispose.ts";
 import type { AgentManager } from "./manager.ts";
-import type { ModelTier } from "./models.ts";
+import { effectiveThinkingLevel, type ModelTier } from "./models.ts";
 
 export interface ClassifyOptions<S extends TSchema> {
   system: string;
@@ -167,7 +167,7 @@ export class SideRunner {
     temperature,
     signal,
   }: CompleteOptions): Promise<string> {
-    const { model, fromPiDefaults } = this.manager.tiers.resolve(tier);
+    const { model, fromPiDefaults, thinkingLevel } = this.manager.tiers.resolve(tier);
 
     if (fromPiDefaults) {
       this.log.debug(
@@ -181,6 +181,7 @@ export class SideRunner {
     const startedAt = Date.now();
 
     const apiKey = await this.manager.apiKeyFor(model.provider);
+    const reasoning = effectiveThinkingLevel(this.manager.settingsManager, thinkingLevel);
 
     const messages: Message[] = [
       { role: "user", content: [{ type: "text", text: user }], timestamp: Date.now() },
@@ -195,11 +196,16 @@ export class SideRunner {
       maxTokens?: number;
       temperature?: number;
       signal?: AbortSignal;
+      reasoning?: SimpleStreamOptions["reasoning"];
     } = {};
     if (apiKey != null) options.apiKey = apiKey;
     if (maxTokens != null) options.maxTokens = maxTokens;
     if (temperature != null) options.temperature = temperature;
     if (signal != null) options.signal = signal;
+    // pi-ai types `reasoning` without "off" but no adapter rejects it: each maps a level to
+    // what the model supports, as for any other level. A level is forwarded as written, not
+    // rewritten.
+    if (reasoning != null) options.reasoning = reasoning as SimpleStreamOptions["reasoning"];
 
     const result = await completeSimple(
       model,

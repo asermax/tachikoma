@@ -58,6 +58,16 @@ export interface ResolvedTier {
   fromPiDefaults: boolean;
 }
 
+/**
+ * The thinking level a one-shot side completion runs at: the reference's `:level`
+ * suffix, else pi's default thinking level, else nothing. A session resolves its
+ * own level through pi.
+ */
+export const effectiveThinkingLevel = (
+  settings: Pick<SettingsManager, "getDefaultThinkingLevel">,
+  suffix?: ThinkingLevel,
+): ThinkingLevel | undefined => suffix ?? settings.getDefaultThinkingLevel();
+
 const FALLBACK_CHAIN: Record<ModelTier, ModelTier[]> = {
   main: ["main"],
   searcher: ["searcher", "main"],
