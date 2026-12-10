@@ -3,9 +3,16 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  type ChatJobEntry,
+  type ClassificationJob,
+  type JobShapes,
+  runClassificationJob,
+} from "../../src/agent/classifier-jobs.ts";
 import type {
   AgentExtensionFactory,
   AppContext,
@@ -15,6 +22,23 @@ import type {
 import skills from "../../src/extensions/skills/index.ts";
 import { SKILLS_USAGE } from "../../src/extensions/skills/usage.ts";
 import { builtinSkillsDir } from "../../src/util/builtin-skills.ts";
+
+/** The classifier role's own chat entry: the skill-selection job's whole list when none is written. */
+const roleEntry: ChatJobEntry = {
+  kind: "chat",
+  source: "role",
+  ref: "zai/glm-5.4:low",
+  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
+  thinkingLevel: "low",
+};
+
+/** The n-th call a mock received, as the case reads it; the case fails when there is no such call. */
+const callAt = <Call>(mock: { mock: { calls: unknown[][] } }, call = 0): Call => {
+  const args = mock.mock.calls[call];
+  if (args == null)
+    throw new Error(`expected a call ${call + 1}; the mock has ${mock.mock.calls.length}`);
+  return args as Call;
+};
 
 // The two bundled guides, read once for the guide-content tests below (disjoint files —
 // read concurrently).
@@ -37,6 +61,8 @@ const setup = async (
   useOptions: UseFactoryOptions | undefined;
   status: ReturnType<typeof vi.fn>;
   classify: ReturnType<typeof vi.fn>;
+  /** The fake side runner's `runJob`: the skill-selection job, over the classifier role's entry. */
+  runJob: ReturnType<typeof vi.fn>;
   log: {
     info: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
@@ -57,6 +83,19 @@ const setup = async (
   const log = { info: vi.fn(), warn: vi.fn(), debug: vi.fn() };
   const status = vi.fn();
   const classify = vi.fn().mockResolvedValue({ skills: [] });
+  // The skill-selection job's fake runner is the real fallback runner over the classifier role's
+  // own entry, on the extension's logger: a turn runs the chat shape, so `classify` is what answers.
+  const runJob = vi.fn().mockImplementation(
+    <T>(
+      job: ClassificationJob,
+      shapes: JobShapes<T>,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<T> =>
+      runClassificationJob(job, [roleEntry], shapes, {
+        log: { debug: log.debug, warn: log.warn },
+        signal: options.signal,
+      }),
+  );
 
   const app = {
     extensionConfig: config,
@@ -70,7 +109,7 @@ const setup = async (
       use: (factory: AgentExtensionFactory, options?: UseFactoryOptions) => {
         factories.push({ factory, options });
       },
-      side: { classify },
+      side: { classify, choose: vi.fn(), runJob },
       isForking: () => false,
     },
     events: { on: vi.fn(() => () => {}) },
@@ -134,6 +173,7 @@ const setup = async (
     useOptions: factories[0]?.options,
     status,
     classify,
+    runJob,
     log,
     runBootstrap: async (name: string) => {
       await bootstrapHooks.get(name)?.();
@@ -251,8 +291,8 @@ describe("skills extension", () => {
     expect(status).toHaveBeenCalledWith("Checking for relevant skills…");
   });
 
-  it("keeps the classifier but suppresses the skill-suggestion status for a background session (no stray)", async () => {
-    const { status, classify, fireSkillSuggestion } = await setup(
+  it("a background session runs the job and shows no status line", async () => {
+    const { status, classify, runJob, fireSkillSuggestion } = await setup(
       { enabled: true, proactiveLoading: true },
       "background",
     );
@@ -261,14 +301,19 @@ describe("skills extension", () => {
       { name: "pdf-tools", description: "Work with PDFs", filePath: "/skills/pdf-tools/SKILL.md" },
     ]);
 
-    // A background task session has no user-facing surface, so the status must not surface (no stray
-    // lead-in) — but the proactive classifier still runs so background tasks keep skill injection.
+    // The job is process-wide configuration: a background task run walks the same model list as a
+    // main session, so its turns keep skill injection.
+    expect(runJob).toHaveBeenCalledTimes(1);
+    expect(callAt<[job: ClassificationJob]>(runJob)[0]).toBe("skillSelection");
     expect(classify).toHaveBeenCalledTimes(1);
+
+    // A background task session has no user-facing surface, so the status must not surface (no
+    // stray lead-in).
     expect(status).not.toHaveBeenCalled();
   });
 
   it("runs no proactive classifier when proactiveLoading is off", async () => {
-    const { classify, fireSkillSuggestion } = await setup({
+    const { classify, runJob, fireSkillSuggestion } = await setup({
       enabled: true,
       proactiveLoading: false,
     });
@@ -278,7 +323,8 @@ describe("skills extension", () => {
     ]);
 
     // The usage-context handler still fires, but it never calls classify — only the suggestion
-    // handler does, and it is not registered when proactiveLoading is off.
+    // handler does, and it is not registered when proactiveLoading is off. No job runs either.
+    expect(runJob).not.toHaveBeenCalled();
     expect(classify).not.toHaveBeenCalled();
   });
 

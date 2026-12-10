@@ -6,11 +6,17 @@ import {
   serializeConversation,
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
+import { type JobShapes, jobFailureBindings } from "../../agent/classifier-jobs.ts";
+import { choiceTable, renderConversation } from "../../agent/classifier-questions.ts";
 import type { SideRunner } from "../../agent/side-run.ts";
 import { readSkillBody, readSkillFile } from "../../agent/skill-body.ts";
 import type { Logger } from "../../log.ts";
 
-export type SkillClassifier = Pick<SideRunner, "classify">;
+/**
+ * The side runner as the skill-selection job uses it: `runJob` walks the job's model list, a chat
+ * entry answers through `classify` and a classifier-type entry through `choose`.
+ */
+export type SkillClassifier = Pick<SideRunner, "runJob" | "classify" | "choose">;
 
 export interface SkillSuggestionDeps {
   classifier: SkillClassifier;
@@ -54,9 +60,29 @@ export const SKILL_CLASSIFY_TIMEOUT_MS = 30_000;
 // conversation does not bloat the classifier call.
 const RECENT_MESSAGES = 16;
 
+// What a classifier-type entry sees of the conversation. The evaluation measured skill selection on
+// such a model with the plain configuration — the last 4 messages, one choice, the top pick; rule
+// text, worked examples and the other variants it tried each measured at about zero or negative
+// (docs/planning/research/jev-skill-classifier-eval/README.md).
+const CLASSIFIER_MESSAGES = 4;
+
 const SYSTEM = `You decide which of the assistant's available skills are worth loading to help with the latest user message.
 
 You are given the recent conversation, the latest user message, and a catalog of available skills (name and description). Select only skills whose full instructions would clearly help the assistant respond to the latest message. Prefer an empty selection when no skill is clearly relevant. Never invent skill names — choose only from the catalog.`;
+
+// The same judgment as `SYSTEM`, put to a classifier-type model as one choice question over the
+// "no skill" option plus each invocable skill. The top pick is the whole selection: one skill, or
+// none. The instruction names that option by the key the table settled on, which is not `none`
+// when a skill is.
+const skillChoiceInstructions = (noneKey: string): string =>
+  `Decide which of the assistant's available skills is worth loading to help with the latest user message. You are given the recent conversation, the latest user message, and a catalog of available skills by name and description. Choose the one skill whose full instructions would clearly help the assistant respond to the latest message. Choose \`${noneKey}\` when no skill is clearly relevant.`;
+
+// What the question's "none" option means.
+const NONE_DESCRIPTION =
+  "No skill is clearly relevant to the latest message; the assistant can answer without loading a skill's instructions";
+
+// Said where the conversation goes when the branch has none: this turn's message is its first.
+const FIRST_MESSAGE_NOTE = "none — this is the first message";
 
 const renderCatalog = (skills: Skill[]): string =>
   skills.map((skill) => `- ${skill.name}: ${skill.description}`).join("\n");
@@ -65,14 +91,17 @@ const renderInput = (conversation: string, latestMessage: string): string =>
   [
     conversation.length > 0
       ? `<conversation>\n${conversation}\n</conversation>`
-      : "<conversation>none — this is the first message</conversation>",
+      : `<conversation>${FIRST_MESSAGE_NOTE}</conversation>`,
     `<latest-user-message>\n${latestMessage}\n</latest-user-message>`,
   ].join("\n\n");
 
-// Run classify against a deadline that aborts the underlying request — not a Promise.race that
-// rejects while leaving the HTTP call in flight. Aborting cancels the provider stream (no dangling
-// request, no late settlement to leak), and the timer is cleared once classify settles. Any
-// rejection (timeout abort or otherwise) degrades to no-injection via the handler's try/catch.
+// Run the skill-selection job against a deadline that aborts the underlying requests — not a
+// Promise.race that rejects while leaving an HTTP call in flight. Aborting cancels the provider
+// stream (no dangling request, no late settlement to leak), and the timer is cleared once the job
+// settles. The deadline is the ceiling for the job's whole model list: an entry that fails quickly
+// leaves the time that remains to the next, and an entry still running when the deadline passes
+// ends the call rather than handing over to a later entry. Any rejection (timeout abort or
+// otherwise) degrades to no-injection via the handler's try/catch.
 const classifyWithDeadline = async <T>(
   classify: (signal: AbortSignal) => Promise<T>,
   ms: number,
@@ -115,8 +144,12 @@ const renderReminder = (skill: Skill): string =>
  * disclosure leaves loading to the model, which "does not always do this". A skill already injected
  * (its content still in context) is re-anchored with a lightweight reminder rather than re-injected
  * in full. The pass is best-effort and never blocks the response: it is skipped inside forks
- * (`isForking`), when no skills are eligible, and on any classify failure. A skill whose content
+ * (`isForking`), when no skills are eligible, and when the classification fails. A skill whose content
  * cannot be read (or is empty) is skipped without aborting the rest.
+ *
+ * The selection is the `skillSelection` classification job: its model list is walked in order until
+ * an entry answers, whichever of the two call shapes that entry uses, and a later entry's selection
+ * is routed exactly like the first's.
  */
 export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionDeps): void => {
   const { classifier, isForking, status, log } = deps;
@@ -165,26 +198,63 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
 
       // The standalone resolver mirrors the SessionManager instance method
       // (buildSessionContext(getEntries(), leafId)); ReadonlySessionManager exposes both inputs.
-      const resolved = buildSessionContext(
-        ctx.sessionManager.getEntries(),
-        ctx.sessionManager.getLeafId(),
-      );
+      const entries = ctx.sessionManager.getEntries();
+      const leafId = ctx.sessionManager.getLeafId();
+      const resolved = buildSessionContext(entries, leafId);
       const conversation = serializeConversation(
         convertToLlm(resolved.messages.slice(-RECENT_MESSAGES)),
       );
+      const latestMessage = event.prompt;
 
       // The classifier sees every invocable skill each turn (not just not-yet-injected ones) so an
       // already-injected skill that's relevant again can be re-anchored with a reminder rather than
       // silently dropped.
-      const selection = await classifyWithDeadline(
-        (signal) =>
+      const shapes: JobShapes<SkillSelection> = {
+        // A chat entry keeps the prompt and the call the job has always made.
+        chat: (entry, context) =>
           classifier.classify({
             system: `${SYSTEM}\n\n<available-skills>\n${renderCatalog(invocable)}\n</available-skills>`,
-            user: renderInput(conversation, event.prompt),
+            user: renderInput(conversation, latestMessage),
             schema: SkillSelectionSchema,
-            tier: "classifier",
-            signal,
+            entry,
+            signal: context.signal,
+            retry: context.isLast,
           }),
+
+        // A classifier-type entry answers one choice question built from the same inputs.
+        classifier: async (entry, context) => {
+          const recent = renderConversation(entries, leafId, CLASSIFIER_MESSAGES);
+          const table = choiceTable(
+            "none",
+            NONE_DESCRIPTION,
+            invocable.map((skill) => ({ name: skill.name, description: skill.description })),
+          );
+
+          const answer = await classifier.choose(
+            entry,
+            {
+              state: {
+                conversation: recent.length > 0 ? recent : FIRST_MESSAGE_NOTE,
+                latest_user_message: latestMessage,
+              },
+              question: {
+                instructions: skillChoiceInstructions(table.noneKey),
+                criteria: table.criteria,
+              },
+            },
+            context,
+          );
+
+          // The "none" option and a key that was never offered both select nothing, and are a
+          // result: no other entry of the list is tried for them.
+          const name = table.pick(answer.choice);
+
+          return { skills: name == null ? [] : [name] };
+        },
+      };
+
+      const selection = await classifyWithDeadline(
+        (signal) => classifier.runJob("skillSelection", shapes, { signal }),
         SKILL_CLASSIFY_TIMEOUT_MS,
       );
 
@@ -240,7 +310,12 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
         },
       };
     } catch (error) {
-      log.warn({ err: error }, "proactive skill selection failed — skipping injection");
+      // `failed` names every entry that failed once all of them have. A deadline abort ends the
+      // call instead, and its line carries the error alone, as before.
+      log.warn(
+        { err: error, ...jobFailureBindings(error) },
+        "proactive skill selection failed — skipping injection",
+      );
       return undefined;
     }
   });

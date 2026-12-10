@@ -1,5 +1,14 @@
+import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import {
+  type ChatJobEntry,
+  type ClassificationJob,
+  type ClassifierJobEntry,
+  type JobEntry,
+  type JobShapes,
+  runClassificationJob,
+} from "../../src/agent/classifier-jobs.ts";
 import { textMessage } from "../../src/domain/message.ts";
 import { SESSION_TOPIC_CHANGED_EVENT } from "../../src/events.ts";
 import type {
@@ -10,9 +19,33 @@ import type {
 } from "../../src/extensions/api.ts";
 import { TANGENT_FOCUS_CUSTOM_TYPE } from "../../src/extensions/boundary/focus.ts";
 import boundary from "../../src/extensions/boundary/index.ts";
+import { RELATED_BRANCH_CUSTOM_TYPE } from "../../src/extensions/boundary/related.ts";
 import { BOOMERANG_STATE } from "../../src/sessions/trunk.ts";
 
 const fakeLog = { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn: vi.fn() };
+
+// --- The fake side runner's classification jobs (a structural fake: no provider, no network) ---
+
+/** The classifier role's own chat entry — a job's whole list when no list is written for it. */
+const roleEntry: ChatJobEntry = {
+  kind: "chat",
+  source: "role",
+  ref: "zai/glm-5.4:low",
+  model: { provider: "zai", id: "glm-5.4" } as unknown as Model<Api>,
+  thinkingLevel: "low",
+};
+
+/** A classifier-type entry: TypeSafe's Jev, a pi classifier model. */
+const jevEntry: ClassifierJobEntry = {
+  kind: "classifier",
+  source: "list",
+  ref: "typesafe/jev-latest",
+  model: {
+    provider: "typesafe",
+    id: "jev-latest",
+    type: "classifier",
+  } as unknown as ClassifierModel<ClassifierApi>,
+};
 
 interface SetupConfig {
   enabled?: boolean;
@@ -25,10 +58,19 @@ interface SetupResult {
   shadowFork: ReturnType<typeof vi.fn>;
   complete: ReturnType<typeof vi.fn>;
   classify: ReturnType<typeof vi.fn>;
+  /** The fake side runner's `choose`: what a classifier-type entry answers. */
+  choose: ReturnType<typeof vi.fn>;
+  /** The fake side runner's `runJob`: the real fallback runner over each job's entries. */
+  runJob: ReturnType<typeof vi.fn>;
   deliver: ReturnType<typeof vi.fn>;
   status: ReturnType<typeof vi.fn>;
   emit: ReturnType<typeof vi.fn>;
   registeredFactory: boolean;
+  /**
+   * The entries the fake runner walks for one job. A job given none runs the chat shape over the
+   * classifier role's own entry, as a job with no list does.
+   */
+  setJobEntries: (job: ClassificationJob, entries: readonly JobEntry[]) => void;
 }
 
 const setup = (config: SetupConfig = {}): SetupResult => {
@@ -41,6 +83,19 @@ const setup = (config: SetupConfig = {}): SetupResult => {
   // Default to a clean no-match so findRelatedBranch returns null without logging an error; tests that
   // want a related-branch match override this.
   const classify = vi.fn().mockResolvedValue({ branchId: null, reason: "none" });
+  const choose = vi.fn();
+  const entriesOf = new Map<ClassificationJob, readonly JobEntry[]>();
+  const runJob = vi.fn().mockImplementation(
+    <T>(
+      job: ClassificationJob,
+      shapes: JobShapes<T>,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<T> =>
+      runClassificationJob(job, entriesOf.get(job) ?? [roleEntry], shapes, {
+        log: { debug: fakeLog.debug, warn: fakeLog.warn },
+        signal: options.signal,
+      }),
+  );
   const deliver = vi.fn();
   const status = vi.fn();
   const emit = vi.fn();
@@ -56,7 +111,7 @@ const setup = (config: SetupConfig = {}): SetupResult => {
       use: () => {
         registeredFactory = true;
       },
-      side: { complete, classify },
+      side: { complete, classify, choose, runJob },
       shadowFork,
       branchFile: vi.fn(),
     },
@@ -78,10 +133,15 @@ const setup = (config: SetupConfig = {}): SetupResult => {
     shadowFork,
     complete,
     classify,
+    choose,
+    runJob,
     deliver,
     status,
     emit,
     registeredFactory,
+    setJobEntries: (job, entries) => {
+      entriesOf.set(job, entries);
+    },
   };
 };
 
@@ -480,6 +540,64 @@ describe("boundary middleware", () => {
     expect(classify).toHaveBeenCalledTimes(1);
     expect(trunk.session.sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledWith(SESSION_TOPIC_CHANGED_EVENT, { reason: "/new" });
+  });
+
+  // The related-branch match is the `relatedBranch` classification job: a classifier-type entry
+  // answers one choice question, and its pick is applied exactly as a chat match's is.
+  it("a classifier entry's match injects the related-branch pointer like a chat match", async () => {
+    const { middleware, choose, runJob, setJobEntries, classify, shadowFork } = setup();
+    setJobEntries("relatedBranch", [jevEntry]);
+    choose.mockResolvedValue({
+      choice: "topic-1",
+      probabilities: { "no-match": 0.05, "topic-1": 0.95 },
+      confidence: 0.95,
+    });
+    const trunk = earlierBranchTrunk();
+    const next = vi.fn();
+    const message = textMessage("test", "back to that earlier thing");
+    message.metadata.forceNew = true;
+
+    await middleware(message, context(trunk), next);
+
+    // The matcher ran on the job's list, and only the classifier entry answered.
+    expect(runJob).toHaveBeenCalledWith("relatedBranch", expect.any(Object));
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    expect(shadowFork).not.toHaveBeenCalled();
+
+    // The chosen branch's pointer is injected as it is for a chat match.
+    expect(trunk.session.sessionManager.appendCustomMessageEntry).toHaveBeenCalledTimes(1);
+    expect(trunk.session.sessionManager.appendCustomMessageEntry).toHaveBeenCalledWith(
+      RELATED_BRANCH_CUSTOM_TYPE,
+      expect.stringContaining("previous branch topic-1"),
+      false,
+      { branchId: "topic-1" },
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it("a classifier entry's no-match injects no related-branch pointer", async () => {
+    const { middleware, choose, runJob, setJobEntries, classify } = setup();
+    // A chat entry waits behind the classifier one: a failure would hand the call to it.
+    setJobEntries("relatedBranch", [jevEntry, roleEntry]);
+    choose.mockResolvedValue({
+      choice: "no-match",
+      probabilities: { "no-match": 0.96, "topic-1": 0.04 },
+      confidence: 0.96,
+    });
+    const trunk = earlierBranchTrunk();
+    const next = vi.fn();
+    const message = textMessage("test", "start over");
+    message.metadata.forceNew = true;
+
+    await middleware(message, context(trunk), next);
+
+    // "No match" is a result: nothing is injected, and no other entry is tried for it.
+    expect(runJob).toHaveBeenCalledWith("relatedBranch", expect.any(Object));
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(classify).not.toHaveBeenCalled();
+    expect(trunk.session.sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
   });
 
   it("records a /rollback target on an auto-shift but not on /new", async () => {
