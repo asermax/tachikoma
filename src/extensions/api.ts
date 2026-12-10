@@ -214,7 +214,10 @@ export interface AgentApi {
   /**
    * Fork the current branch of `sourceSessionFile` into a throwaway headless session for
    * non-invasive topic-shift classification — the source transcript is never mutated. The returned
-   * handle runs one classification turn and is disposed (which deletes the forked file). See the
+   * handle runs one classification turn and is disposed (which deletes the forked file).
+   * `options.model` pins the fork's model over `tier`, and `options.autoRetry: false` makes each
+   * turn one request. Read a turn with `ask` when a failed turn must fail the call: it throws
+   * unless the turn stopped, where `prompt` returns the turn's text with no such check. See the
    * `session-tree` helpers for direct branch/tree access on a live session.
    */
   shadowFork(sourceSessionFile: string, options?: ShadowForkOptions): Promise<ShadowFork>;

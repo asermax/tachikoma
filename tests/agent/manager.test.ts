@@ -2,7 +2,11 @@ import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-a
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClassifierJobs } from "../../src/agent/classifier-jobs.ts";
-import { isolatedLoaderOptions, selectExtensionFactories } from "../../src/agent/manager.ts";
+import {
+  isolatedLoaderOptions,
+  selectExtensionFactories,
+  settingsWithoutAutoRetry,
+} from "../../src/agent/manager.ts";
 import type { AgentExtensionFactory } from "../../src/extensions/api.ts";
 
 const h = vi.hoisted(() => {
@@ -17,6 +21,12 @@ const h = vi.hoisted(() => {
     leafId: "leaf-1",
     forkedFile: "/ws/root/.tachikoma/pi/sessions/forked.jsonl",
   };
+  // Drives the shared SettingsManager fake: its effective settings and project-trust state. Like
+  // the real one, `getSettings` answers a clone, so a caller cannot change the shared settings.
+  const settingsState: { settings: Record<string, unknown>; projectTrusted: boolean } = {
+    settings: {},
+    projectTrusted: true,
+  };
 
   return {
     fsState,
@@ -25,6 +35,7 @@ const h = vi.hoisted(() => {
     tiersInstances,
     registryInstances,
     shadowState,
+    settingsState,
     loaderReload: vi.fn(),
     createAgentSessionMock: vi.fn(),
     modelRuntimeCreate: vi.fn((options?: Record<string, unknown>) => ({
@@ -34,6 +45,17 @@ const h = vi.hoisted(() => {
     getApiKeyMock: vi.fn(),
     createBranchedSessionMock: vi.fn(),
     rmMock: vi.fn(),
+    // The private settings copy: a record of what `SettingsManager.inMemory` was handed, with
+    // `getSettings` of its own so a test can tell a read on the copy from one on the shared one.
+    settingsInMemory: vi.fn(
+      (settings: Record<string, unknown> = {}, options?: { projectTrusted?: boolean }) => ({
+        kind: "settings-copy",
+        settings,
+        options,
+        getSettings: vi.fn(() => structuredClone(settings)),
+        isProjectTrusted: vi.fn(() => options?.projectTrusted === true),
+      }),
+    ),
   };
 });
 
@@ -44,12 +66,14 @@ const {
   tiersInstances,
   registryInstances,
   shadowState,
+  settingsState,
   loaderReload,
   createAgentSessionMock,
   modelRuntimeCreate,
   getApiKeyMock,
   createBranchedSessionMock,
   rmMock,
+  settingsInMemory,
 } = h;
 
 vi.mock("node:fs", () => ({
@@ -95,12 +119,12 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
       }
     },
     SettingsManager: {
-      create: vi.fn((root: string, piDir: string) => ({
+      create: vi.fn(() => ({
         kind: "settings",
-        root,
-        piDir,
-        getSettings: () => ({}),
+        getSettings: vi.fn(() => structuredClone(h.settingsState.settings)),
+        isProjectTrusted: vi.fn(() => h.settingsState.projectTrusted),
       })),
+      inMemory: h.settingsInMemory,
     },
     SessionManager: {
       inMemory: fakeSessionManager("inMemory"),
@@ -176,7 +200,12 @@ const makeSession = (
   overrides: Partial<{
     prompt: ReturnType<typeof vi.fn>;
     dispose: ReturnType<typeof vi.fn>;
-    messages: Array<{ role: string; content: Array<{ type: string; text: string }> }>;
+    messages: Array<{
+      role: string;
+      content: Array<{ type: string; text?: string }>;
+      stopReason?: string;
+      errorMessage?: string;
+    }>;
   }> = {},
 ) => ({
   prompt: vi.fn().mockResolvedValue(undefined),
@@ -202,6 +231,9 @@ beforeEach(() => {
   rmMock.mockResolvedValue(undefined);
   shadowState.leafId = "leaf-1";
   shadowState.forkedFile = "/ws/root/.tachikoma/pi/sessions/forked.jsonl";
+  settingsState.settings = {};
+  settingsState.projectTrusted = true;
+  settingsInMemory.mockClear();
   createAgentSessionMock.mockReset();
   createAgentSessionMock.mockResolvedValue({
     session: makeSession(),
@@ -429,6 +461,56 @@ describe("AgentManager.classifierJobs", () => {
     );
     expect(recorded(registryInstances, "find")).toHaveBeenCalledWith("zai", "glm-5.4");
     expect(recorded(tiersInstances, "resolve")).not.toHaveBeenCalled();
+  });
+});
+
+describe("settingsWithoutAutoRetry", () => {
+  it("the copy keeps every other setting and the project-trust state", async () => {
+    const settings = {
+      retry: {
+        enabled: true,
+        maxRetries: 5,
+        baseDelayMs: 250,
+        provider: { maxRetryDelayMs: 60_000 },
+      },
+      defaultTools: ["read"],
+      compaction: { enabled: false, keepRecentTokens: 1000 },
+    } as const;
+    settingsState.settings = settings;
+    settingsState.projectTrusted = false;
+    const manager = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig(),
+      makeSources(),
+      makeLog(),
+    );
+
+    const copy = settingsWithoutAutoRetry(manager.settingsManager);
+
+    // Built in memory, from the shared manager's effective settings: only the retry's switch moved.
+    expect(settingsInMemory).toHaveBeenCalledOnce();
+    const expected = { ...settings, retry: { ...settings.retry, enabled: false } };
+    expect(settingsInMemory.mock.calls[0]).toStrictEqual([expected, { projectTrusted: false }]);
+    expect(copy.getSettings()).toStrictEqual(expected);
+    expect(copy.isProjectTrusted()).toBe(false);
+    expect(manager.settingsManager.getSettings()).toStrictEqual(settings);
+  });
+
+  it("the copy turns the retry off alone when the shared settings have no retry block", async () => {
+    settingsState.settings = { defaultTools: ["read"] };
+    const manager = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig(),
+      makeSources(),
+      makeLog(),
+    );
+
+    settingsWithoutAutoRetry(manager.settingsManager);
+
+    expect(settingsInMemory.mock.calls[0]).toStrictEqual([
+      { defaultTools: ["read"], retry: { enabled: false } },
+      { projectTrusted: true },
+    ]);
   });
 });
 
@@ -817,6 +899,53 @@ describe("AgentManager.open", () => {
 
     await expect(manager.open()).resolves.toBe(session);
   });
+
+  it("open builds a private settings copy with auto-retry off and hands it to the loader and the session", async () => {
+    const log = makeLog();
+    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+
+    await manager.open({ autoRetry: false });
+
+    // One private copy of the shared settings …
+    expect(settingsInMemory).toHaveBeenCalledOnce();
+    const copy = settingsInMemory.mock.results[0]?.value;
+    if (copy == null) throw new Error("open built no settings copy");
+    // … is what the loader and the session were given, and where the tool defaults were read. The
+    // shared manager was read once: for the settings the copy is built from.
+    expect(capturedLoaderOptions[0]?.settingsManager).toBe(copy);
+    expect(createAgentSessionMock.mock.calls[0]?.[0].settingsManager).toBe(copy);
+    expect(copy.getSettings).toHaveBeenCalledOnce();
+    expect(manager.settingsManager.getSettings).toHaveBeenCalledOnce();
+    expect(log.debug).toHaveBeenCalledWith(
+      expect.objectContaining({ autoRetry: false }),
+      "opening session",
+    );
+  });
+
+  it("open shares the settings manager unless auto-retry is off", async () => {
+    const log = makeLog();
+    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+
+    await manager.open();
+    await manager.open({ autoRetry: true });
+
+    // No copy, and the one manager everywhere: a session that does not turn the retry off opens as
+    // it always did.
+    expect(settingsInMemory).not.toHaveBeenCalled();
+    expect(capturedLoaderOptions).toHaveLength(2);
+    expect(createAgentSessionMock).toHaveBeenCalledTimes(2);
+    for (const loaderOptions of capturedLoaderOptions) {
+      expect(loaderOptions.settingsManager).toBe(manager.settingsManager);
+    }
+    for (const call of createAgentSessionMock.mock.calls) {
+      expect(call[0]?.settingsManager).toBe(manager.settingsManager);
+    }
+    const opening = vi
+      .mocked(log.debug)
+      .mock.calls.filter(([, message]) => message === "opening session");
+    expect(opening).toHaveLength(2);
+    for (const [bindings] of opening) expect(bindings).not.toHaveProperty("autoRetry");
+  });
 });
 
 describe("AgentManager.forkAndContinue", () => {
@@ -860,6 +989,33 @@ describe("AgentManager.forkAndContinue", () => {
 describe("AgentManager.shadowFork", () => {
   const makeForkSession = (text: string) =>
     makeSession({ messages: [{ role: "assistant", content: [{ type: "text", text }] }] });
+
+  /** A manager over the fixture workspace, with a logger a case can read. */
+  const makeManager = async (log = makeLog()) =>
+    AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+
+  /** A fork whose one turn ended with `stopReason`; a failed one carries pi's error message. */
+  const makeTurnSession = (turn: { stopReason: string; errorMessage?: string; text?: string }) =>
+    makeSession({
+      messages: [
+        { role: "user", content: [{ type: "text", text: "classify" }] },
+        {
+          role: "assistant",
+          content: turn.text == null ? [] : [{ type: "text", text: turn.text }],
+          stopReason: turn.stopReason,
+          ...(turn.errorMessage != null ? { errorMessage: turn.errorMessage } : {}),
+        },
+      ],
+    });
+
+  /** A fork over `session`, with the logger its manager warns on. */
+  const openForkOver = async (session: ReturnType<typeof makeSession>) => {
+    createAgentSessionMock.mockResolvedValue({ session, modelFallbackMessage: null });
+    const log = makeLog();
+    const fork = await (await makeManager(log)).shadowFork("/sessions/live.jsonl");
+
+    return { fork, log };
+  };
 
   it("forks the source branch into a bare, tool-free headless session (R6, S2)", async () => {
     const session = makeForkSession('{"decision":"shift"}');
@@ -922,6 +1078,143 @@ describe("AgentManager.shadowFork", () => {
 
     await expect(manager.shadowFork("/sessions/empty.jsonl")).rejects.toThrow(/no entries/);
     expect(createAgentSessionMock).not.toHaveBeenCalled();
+  });
+
+  it("shadowFork passes a pinned model through to open", async () => {
+    const manager = await makeManager();
+    const open = vi.spyOn(manager, "open");
+    // A configured classifier tier is what the fork would run on without a pin.
+    recorded(tiersInstances, "configuredRef").mockReturnValue({
+      provider: "anthropic",
+      id: "claude",
+    });
+    recorded(tiersInstances, "resolve").mockReturnValue({ model: { id: "tier-model" } });
+    recorded(tiersInstances, "resolveRef").mockReturnValue({
+      model: { id: "pinned" },
+      thinkingLevel: "low",
+    });
+
+    const fork = await manager.shadowFork("/sessions/live.jsonl", { model: "zai/glm-5.4:low" });
+    await fork.dispose();
+
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ model: "zai/glm-5.4:low" }));
+    // The pin decides the session's model and thinking level; the tier is not resolved.
+    expect(recorded(tiersInstances, "resolveRef")).toHaveBeenCalledWith("zai/glm-5.4:low");
+    expect(recorded(tiersInstances, "resolve")).not.toHaveBeenCalled();
+    expect(createAgentSessionMock.mock.calls.at(-1)?.[0]).toMatchObject({
+      model: { id: "pinned" },
+      thinkingLevel: "low",
+    });
+  });
+
+  it("shadowFork asks for no auto-retry switch unless it is turned off", async () => {
+    const manager = await makeManager();
+    const open = vi.spyOn(manager, "open");
+
+    const plain = await manager.shadowFork("/sessions/live.jsonl");
+    await plain.dispose();
+    const asBefore = await manager.shadowFork("/sessions/live.jsonl", { autoRetry: true });
+    await asBefore.dispose();
+
+    // A fork that asks for nothing, or for the default, opens exactly as before.
+    expect(open).toHaveBeenCalledTimes(2);
+    for (const [options] of open.mock.calls) expect(options).not.toHaveProperty("autoRetry");
+    expect(settingsInMemory).not.toHaveBeenCalled();
+
+    const single = await manager.shadowFork("/sessions/live.jsonl", { autoRetry: false });
+    await single.dispose();
+
+    expect(open).toHaveBeenLastCalledWith(expect.objectContaining({ autoRetry: false }));
+    // … and that fork is the one seated on the private copy.
+    expect(settingsInMemory).toHaveBeenCalledOnce();
+    expect(createAgentSessionMock.mock.calls.at(-1)?.[0].settingsManager).toBe(
+      settingsInMemory.mock.results[0]?.value,
+    );
+  });
+
+  it("ask returns the text of a turn that stopped", async () => {
+    const session = makeTurnSession({ stopReason: "stop", text: '{"decision":"shift"}' });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.ask("classify")).resolves.toBe('{"decision":"shift"}');
+    expect(session.prompt).toHaveBeenCalledWith("classify");
+  });
+
+  it("ask throws, naming the reason, for an errored turn", async () => {
+    const session = makeTurnSession({
+      stopReason: "error",
+      errorMessage: "500 Internal Server Error",
+    });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.ask("classify")).rejects.toThrow(
+      /^shadow fork turn ended with stopReason "error": 500 Internal Server Error$/,
+    );
+  });
+
+  it("ask throws, naming the reason alone, for a turn with no provider message", async () => {
+    // A reply cut at the output limit ends with `length` and carries no error message.
+    const session = makeTurnSession({ stopReason: "length", text: '{"decision":"con' });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.ask("classify")).rejects.toThrow(
+      /^shadow fork turn ended with stopReason "length"$/,
+    );
+  });
+
+  it("ask throws when the turn left no assistant message", async () => {
+    const session = makeSession({
+      messages: [{ role: "user", content: [{ type: "text", text: "classify" }] }],
+    });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.ask("classify")).rejects.toThrow(
+      /^shadow fork turn ended without an assistant message$/,
+    );
+  });
+
+  it("prompt still returns an empty string for an errored turn", async () => {
+    // The contract `ask_branch` reads: a failed lookup is an empty answer, not a failed tool call.
+    const session = makeTurnSession({
+      stopReason: "error",
+      errorMessage: "500 Internal Server Error",
+    });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.prompt("classify")).resolves.toBe("");
+  });
+
+  it("prompt returns the text a failed turn wrote before it failed", async () => {
+    // A connection that drops mid-reply leaves what was written on the errored message. `prompt`
+    // hands it back unchecked; `ask` refuses it, which is the difference between the two.
+    const session = makeTurnSession({
+      stopReason: "error",
+      errorMessage: "terminated",
+      text: '{"decision":"shift"} (and',
+    });
+    const { fork } = await openForkOver(session);
+
+    await expect(fork.prompt("classify")).resolves.toBe('{"decision":"shift"} (and');
+    await expect(fork.ask("classify")).rejects.toThrow(
+      /^shadow fork turn ended with stopReason "error": terminated$/,
+    );
+  });
+
+  it("ask passes on a turn pi rejects, as prompt does", async () => {
+    // No stored credential for the model's provider: pi refuses the turn before it starts.
+    const rejected = new Error("No API key found for zai.");
+    const session = makeSession({ prompt: vi.fn().mockRejectedValue(rejected) });
+    const { fork, log } = await openForkOver(session);
+
+    await expect(fork.prompt("classify")).rejects.toBe(rejected);
+    await expect(fork.ask("classify")).rejects.toBe(rejected);
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        err: "No API key found for zai.",
+        forkedFile: "/ws/root/.tachikoma/pi/sessions/forked.jsonl",
+      },
+      "shadow fork prompt failed",
+    );
   });
 });
 

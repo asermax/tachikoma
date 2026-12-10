@@ -147,17 +147,25 @@ const textOf = (message: AssistantMessage): string =>
     .map((block) => block.text)
     .join("");
 
-/** Last assistant turn's text from a session's message log. */
-export const lastAssistantText = (messages: readonly { role: string }[]): string => {
+/** Last assistant turn's message from a session's message log: undefined when there is none. */
+export const lastAssistantMessage = (
+  messages: readonly { role: string }[],
+): AssistantMessage | undefined => {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message == null || message.role !== "assistant") continue;
     if (!Array.isArray((message as { content?: unknown }).content)) continue;
 
-    return textOf(message as AssistantMessage);
+    return message as AssistantMessage;
   }
 
-  return "";
+  return undefined;
+};
+
+/** Last assistant turn's text from a session's message log. */
+export const lastAssistantText = (messages: readonly { role: string }[]): string => {
+  const message = lastAssistantMessage(messages);
+  return message == null ? "" : textOf(message);
 };
 
 /**

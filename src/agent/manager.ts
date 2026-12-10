@@ -23,21 +23,36 @@ import { forceLoadSkillsFactory } from "./force-load-skills.ts";
 import { type ModelTier, ModelTiers } from "./models.ts";
 import { resolveSessionTools, selectPiBuiltinExtensions } from "./pi-builtins.ts";
 import { buildMainSystemPrompt } from "./prompts.ts";
-import { lastAssistantText } from "./side-run.ts";
+import { lastAssistantMessage, lastAssistantText } from "./side-run.ts";
 
 /**
  * A throwaway headless session forked from a live branch, used for non-invasive topic-shift
- * classification. `prompt` runs one agent turn against the forked conversation and returns the
- * assistant text; `dispose` tears down the session and deletes the temporary forked file.
+ * classification. `prompt` and `ask` each run one agent turn against the forked conversation and
+ * return the assistant text. `ask` throws unless the turn stopped, so a caller that hands a failed
+ * turn over to another model does not read it as a reply. `dispose` tears down the session and
+ * deletes the temporary forked file.
  */
 export interface ShadowFork {
+  /**
+   * The turn's text with no check on how the turn ended: a failed turn answers with whatever it
+   * wrote before failing, often nothing. Used by `ask_branch`.
+   */
   prompt(text: string): Promise<string>;
+  /** The assistant text of a turn that ended with `stopReason: "stop"`; throws for any other end. */
+  ask(text: string): Promise<string>;
   dispose(): Promise<void>;
 }
 
 export interface ShadowForkOptions {
   systemPrompt?: string;
   tier?: ModelTier;
+  /** An explicit "provider/model-id[:thinkingLevel]" reference; pins the model over `tier`. */
+  model?: string;
+  /**
+   * Run the turn on pi's auto-retry (default true). Off makes one request per turn; see
+   * `OpenSessionOptions.autoRetry`.
+   */
+  autoRetry?: boolean;
 }
 
 export interface AgentSessionSources {
@@ -69,6 +84,13 @@ export interface OpenSessionOptions {
   tier?: ModelTier;
   /** Explicit "provider/model-id[:thinkingLevel]" reference; pins the model over `tier`. */
   model?: string;
+  /**
+   * Run the session on pi's turn auto-retry (default true). Off, the session is seated on a
+   * private in-memory copy of the settings with the retry disabled, so one prompt is one request
+   * however the provider answers: for a one-prompt fork that is one entry of a fallback list and
+   * hands a failed turn over to the next. Nothing is read from or written to disk for the copy.
+   */
+  autoRetry?: boolean;
   /**
    * Fully isolate the system prompt: suppress pi's APPEND_SYSTEM.md auto-append, project context
    * files (AGENTS.md/CLAUDE.md), and the skills catalog, so the session sees exactly its own
@@ -154,6 +176,21 @@ export const isolatedLoaderOptions = () => ({
   noContextFiles: true,
   noSkills: true,
 });
+
+/**
+ * A session-private settings manager: the effective settings with pi's turn auto-retry off. It is
+ * built from the shared manager's settings in memory and never saved, so nothing is read from or
+ * written to disk, and it keeps the project-trust state the resource loader reads. The changed
+ * settings are passed to `inMemory` itself: an override applied afterwards would not survive the
+ * reload the loader runs before a session is created.
+ */
+export const settingsWithoutAutoRetry = (shared: SettingsManager): SettingsManager => {
+  const settings = shared.getSettings();
+  return SettingsManager.inMemory(
+    { ...settings, retry: { ...settings.retry, enabled: false } },
+    { projectTrusted: shared.isProjectTrusted() },
+  );
+};
 
 export class AgentManager {
   readonly modelRuntime: ModelRuntime;
@@ -252,9 +289,17 @@ export class AgentManager {
         tier: options.tier,
         model: options.model,
         bare: options.bare === true,
+        ...(options.autoRetry === false ? { autoRetry: false } : {}),
       },
       "opening session",
     );
+
+    // One settings manager for every place this session reads its settings. A fork that must make
+    // one request per prompt is seated on a private copy with pi's turn auto-retry off.
+    const settingsManager =
+      options.autoRetry === false
+        ? settingsWithoutAutoRetry(this.settingsManager)
+        : this.settingsManager;
 
     const bare = options.bare === true;
     // The main base prompt (identity + hygiene + workspace root) is core-owned: it replaces pi's
@@ -290,7 +335,7 @@ export class AgentManager {
     const loader = new DefaultResourceLoader({
       cwd: workspace.root,
       agentDir: workspace.piDir,
-      settingsManager: this.settingsManager,
+      settingsManager,
       extensionFactories,
       ...(systemPromptOverride != null ? { systemPromptOverride: () => systemPromptOverride } : {}),
       ...(options.isolatePrompt === true ? isolatedLoaderOptions() : {}),
@@ -300,7 +345,7 @@ export class AgentManager {
     });
     await loader.reload();
 
-    const tools = resolveSessionTools(options, this.settingsManager.getSettings().defaultTools);
+    const tools = resolveSessionTools(options, settingsManager.getSettings().defaultTools);
 
     const sessionManager =
       options.inMemory === true
@@ -332,7 +377,7 @@ export class AgentManager {
       ...(options.customTools != null ? { customTools: options.customTools } : {}),
       resourceLoader: loader,
       sessionManager,
-      settingsManager: this.settingsManager,
+      settingsManager,
       modelRuntime: this.modelRuntime,
     });
 
@@ -477,21 +522,47 @@ export class AgentManager {
       tier,
       tools: [],
       ...(options.systemPrompt != null ? { systemPrompt: options.systemPrompt } : {}),
+      // Only an option that changes the default is passed on, so a fork that asks for nothing
+      // opens as it always did.
+      ...(options.model != null ? { model: options.model } : {}),
+      ...(options.autoRetry === false ? { autoRetry: false } : {}),
     });
 
     this.log.debug({ sourceSessionFile, forkedFile, tier }, "shadow fork created");
 
+    /** One agent turn; a turn pi rejects is logged and rethrown. */
+    const runTurn = async (text: string): Promise<void> => {
+      try {
+        await session.prompt(text);
+      } catch (error) {
+        this.log.warn(
+          { err: error instanceof Error ? error.message : String(error), forkedFile },
+          "shadow fork prompt failed",
+        );
+
+        throw error;
+      }
+    };
+
     return {
       prompt: async (text) => {
-        try {
-          await session.prompt(text);
-        } catch (error) {
-          this.log.warn(
-            { err: error instanceof Error ? error.message : String(error), forkedFile },
-            "shadow fork prompt failed",
-          );
+        await runTurn(text);
 
-          throw error;
+        return lastAssistantText(session.messages);
+      },
+      ask: async (text) => {
+        await runTurn(text);
+
+        // pi ends a failed turn with an error stop reason instead of throwing, so how the turn
+        // ended is read here, where the session is still in reach.
+        const message = lastAssistantMessage(session.messages);
+        if (message == null) throw new Error("shadow fork turn ended without an assistant message");
+        if (message.stopReason !== "stop") {
+          const reason = `shadow fork turn ended with stopReason "${message.stopReason}"`;
+
+          throw new Error(
+            message.errorMessage == null ? reason : `${reason}: ${message.errorMessage}`,
+          );
         }
 
         return lastAssistantText(session.messages);
