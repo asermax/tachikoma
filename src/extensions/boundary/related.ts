@@ -101,7 +101,7 @@ export const findRelatedBranch = async (
 
   try {
     const shapes: JobShapes<BranchMatch["branchId"]> = {
-      // A chat entry keeps the prompt and the call the matcher has always made.
+      // A chat entry answers the prompt above, through `classify`.
       chat: async (entry, context) => {
         const result: BranchMatch = await deps.side.classify({
           schema: BranchMatchSchema,

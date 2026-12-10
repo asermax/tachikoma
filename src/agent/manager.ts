@@ -522,8 +522,8 @@ export class AgentManager {
       tier,
       tools: [],
       ...(options.systemPrompt != null ? { systemPrompt: options.systemPrompt } : {}),
-      // Only an option that changes the default is passed on, so a fork that asks for nothing
-      // opens as it always did.
+      // Only an option that changes the default is passed on, so a fork that asks for nothing opens
+      // on the defaults.
       ...(options.model != null ? { model: options.model } : {}),
       ...(options.autoRetry === false ? { autoRetry: false } : {}),
     });

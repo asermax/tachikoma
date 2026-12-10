@@ -13,10 +13,10 @@ import type { AgentApi } from "../api.ts";
  *
  * The decision is the `topicShift` classification job: its model list is walked in order until an
  * entry answers. A chat entry forks the live branch into a throwaway headless session and asks the
- * conversation itself, as the decision always has; a classifier-type entry opens no session and
- * answers one choice question over the decisions valid for the current state. The live session is
- * never mutated (R6). Detection fails open (R11): once every entry has failed, the decision is
- * `continue`, so a classifier failure never blocks the message.
+ * conversation itself; a classifier-type entry opens no session and answers one choice question
+ * over the decisions valid for the current state. The live session is never mutated (R6). Detection
+ * fails open (R11): once every entry has failed, the decision is `continue`, so a classifier failure
+ * never blocks the message.
  */
 
 export interface ShiftDeps {
@@ -262,10 +262,11 @@ const isDecision = (value: unknown): value is ShiftDecision =>
   value === "summarize-to-checkpoint";
 
 /**
- * The strict read of a chat entry's reply: the first `{` to the last `}` is read as before, so a
- * reply that parsed still parses the same way. What is strict is the failure: a reply that is blank,
- * is not JSON or names no recognized decision fails the entry — a {@link JobReplyError} the runner
- * hands to the next one — where it used to read as `continue` without a log line.
+ * The strict read of a chat entry's reply. The first `{` to the last `}` is the JSON, so prose
+ * around it is ignored. What is strict is the failure: a reply that is blank, is not JSON or names
+ * no recognized decision throws a {@link JobReplyError}, and the runner hands the call to the next
+ * entry. Nothing is read as `continue` here; that decision comes only from the fail-open path, once
+ * every entry has failed.
  */
 const parseDecisionStrict = (text: string): ShiftDecision => {
   if (text.trim() === "") throw new JobReplyError("empty reply");
@@ -310,8 +311,8 @@ export const classifyShift = async (deps: ShiftDeps, input: ShiftInput): Promise
       chat: async (entry, context) => {
         const fork = await deps.shadowFork(input.sessionFile, {
           systemPrompt: deps.getSystemPrompt(),
-          // A role entry opens the fork on its tier, so pi's session-restore rule for the role is
-          // unchanged; a list entry pins the model it was written as.
+          // A role entry opens the fork on its tier, which is what lets pi apply its session-restore
+          // rule for the role; a list entry pins the model it was written as.
           ...(entry.source === "role" ? { tier: "classifier" } : { model: entry.ref }),
           // An entry that is not the last makes one request, so a failed turn hands over at once.
           ...(context.isLast ? {} : { autoRetry: false }),

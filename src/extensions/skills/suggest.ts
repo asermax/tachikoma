@@ -210,7 +210,7 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
       // already-injected skill that's relevant again can be re-anchored with a reminder rather than
       // silently dropped.
       const shapes: JobShapes<SkillSelection> = {
-        // A chat entry keeps the prompt and the call the job has always made.
+        // A chat entry answers the chat prompt above, through `classify`.
         chat: (entry, context) =>
           classifier.classify({
             system: `${SYSTEM}\n\n<available-skills>\n${renderCatalog(invocable)}\n</available-skills>`,
@@ -311,7 +311,7 @@ export const registerSkillSuggestion = (pi: ExtensionAPI, deps: SkillSuggestionD
       };
     } catch (error) {
       // `failed` names every entry that failed once all of them have. A deadline abort ends the
-      // call instead, and its line carries the error alone, as before.
+      // call instead, and its line carries the error alone.
       log.warn(
         { err: error, ...jobFailureBindings(error) },
         "proactive skill selection failed — skipping injection",

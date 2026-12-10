@@ -26,7 +26,10 @@ export interface JobEntryBase {
   source: "list" | "role";
 }
 
-/** A chat model: the job keeps the prompt and the call it has today. */
+/**
+ * A chat model. The job asks it in prose — a JSON one-shot, or a turn of a shadow fork — where a
+ * classifier entry is asked one choice question.
+ */
 export interface ChatJobEntry extends JobEntryBase {
   kind: "chat";
   model: Model<Api>;
@@ -100,8 +103,10 @@ const reasonText = (text: string): string => {
 /**
  * Why one attempt failed, in the log's vocabulary. A {@link JobReplyError} gives its own reason; a
  * reply that fails its schema is a `schema mismatch`; text that is not JSON is an `unparseable
- * reply`; anything else is a `provider error`, a missing credential included. Whitespace runs
- * collapse to one space, and no request header or body is read.
+ * reply`; anything else is a `provider error`, a missing credential included. The prefix says that
+ * the failure was not recognized as a reply's, no more: a fault thrown by the code around a call
+ * reads the same way, its message kept. Whitespace runs collapse to one space, and no request header
+ * or body is read.
  */
 export const jobFailureReason = (error: unknown): string => {
   if (error instanceof JobReplyError) return reasonText(error.reason);
@@ -234,7 +239,10 @@ export class ClassifierJobs {
 
 /** What a shape is told about the attempt it runs. */
 export interface JobAttemptContext {
-  /** True for the last entry — the only one that keeps the retries the call has today. */
+  /**
+   * True for the last entry — the only one whose call keeps its own retries. Every other entry makes
+   * one attempt, and the next entry is its retry.
+   */
   isLast: boolean;
   /** The call's signal, for a job that runs under a deadline. */
   signal?: AbortSignal;
