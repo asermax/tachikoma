@@ -393,8 +393,9 @@ describe("SideRunner.choose on the wire", () => {
   });
 
   it("a missing credential fails the call before any request", async () => {
-    // pi would otherwise take the provider's key from the environment.
-    expect(process.env.TYPESAFE_API_KEY).toBeUndefined();
+    // pi would otherwise take the provider's key from the environment. The variable is removed for
+    // this case, so the outcome is the same on a machine that holds one; the `afterEach` restores it.
+    vi.stubEnv(KEY_VARIABLE, undefined);
 
     // A second runtime, whose credential file does not exist yet: pi finds nothing stored.
     const bareDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-bare-"));
