@@ -1,118 +1,118 @@
 [
- {
-  "name": "anilist",
-  "description": "Use when Agustin wants to track anime or manga, manage his AniList, search anime, add/remove shows from his watch list, or get watch recommendations. Triggers: \"what should I watch\", AniList operations, seasonal anime, manga lists. Do not use for YouTube videos (watch-later) or for simply chatting about a show already tracked."
- },
- {
-  "name": "backup",
-  "description": "Use when managing database backups (status, create, restore) or discussing backup strategy. Triggers: \"backup\", \"database backup\", \"restore database\", \"backup status\", CouchDB export/restore. Do not use for wallet expense entry even when the wallet skill calls its own nightly backup reference \u2014 wallet covers that."
- },
- {
-  "name": "browser",
-  "description": "Use when a task needs a real browser session: logging into a service, filling a form, clicking through a flow, a screenshot, or reading a page that needs JS or an existing login. Triggers: \"open ... with agent-browser\", \"log in to\", \"fill out this form\", \"take a screenshot\", \"click through\", quiz/lesson driving, a login or SSO URL pasted as the message. Do not use for plain web research (web-search) or for reading a static article."
- },
- {
-  "name": "calendar",
-  "description": "Use when Agustin asks about his calendar or schedule directly: events on a date, appointments, free time, creating/moving a calendar event. Triggers: \"do I have anything on...\", \"what's on my calendar\", \"move it to 7pm\", \"create an event\". Do not use for routine/activity check-ins and weekly plans (routines) \u2014 routines calls calendar itself when needed."
- },
- {
-  "name": "deps",
-  "description": "Use for the tracked dependency manifest: check for updates, tool versions, update packages, track/untrack a dependency. Triggers: \"check for updates\", \"what version is X\", \"update deps\", \"are there new versions\", dependency background tasks. Do not use for upgrading tachikoma itself (tachikoma-upgrade)."
- },
- {
-  "name": "diagrams",
-  "description": "Use when a diagram must be rendered as an image (mermaid, flowchart, sequence, gantt) or sent via Telegram. Triggers: \"render this mermaid\", \"make a diagram\", \"turn this into a chart\". Not for images from text prompts (media-generation) or PDFs (share-markdown)."
- },
- {
-  "name": "elevenreader",
-  "description": "Use when something should be sent to the ElevenReader app for listening, or the Reader library is managed. Triggers: \"send to ElevenReader\", \"listen version\", \"make it listenable\", upload a PDF/article, list or delete Reader entries. Do not use for saving an article to read later (reading-list) unless listening is also requested."
- },
- {
-  "name": "japanese",
-  "description": "Use for Japanese practice or immersion exercises. Triggers: \"practice japanese\", nihongo, \u65e5\u672c\u8a9e, scenario practice. Not for anime tracking (anilist)."
- },
- {
-  "name": "katachi",
-  "description": "Use when working with katachi-enabled projects (seemux, tachikoma, zenki) ON THEIR SPECS/DELTAS: delta management, spec-driven development, project analysis, katachi workflow questions. Triggers: \"add a delta\", \"katachi\", \"spec\", \"delta\". Do not use just because the message contains file paths, a skill reference path, a <task> block, or instructions to read a file \u2014 those are harness text, not katachi work; pick the skill the task is actually about."
- },
- {
-  "name": "linkedin",
-  "description": "Use for managing Agustin's LinkedIn account through the browser: connection requests, messages, people suggestions."
- },
- {
-  "name": "media-generation",
-  "description": "Use when NEW images or audio/voice messages must be created. Triggers: \"generate an image\", \"create a picture\", \"edit this image\", \"make a voice message\", \"say this in audio\", TTS, \"send me a voice note\". Do not use to analyze or transcribe media the user sent (media-processing)."
- },
- {
-  "name": "media-processing",
-  "description": "Use when the user SENT media to be analyzed or transcribed: an image, photo, screenshot, receipt, voice message, audio, video, PDF or YouTube URL. Triggers: \"analyze this image\", \"read this receipt\", \"describe this\", \"transcribe\", \"summarize this video\", \"process this PDF\", or an <attachments> block with a file. Also for digest/filter generation over articles. Do not use to create media (media-generation). When a receipt is sent to log an expense, pick wallet (plus media-processing only if the receipt text must be read first)."
- },
- {
-  "name": "presentation-builder",
-  "description": "Use when planning, writing or reviewing a talk or slide deck. Triggers: \"plan a talk\", \"slides\", \"presentation\", \"skeleton review\". Do not use for a meeting, a reminder about a meeting, or general notes \u2014 \"meeting\" alone is not a talk."
- },
- {
-  "name": "reading-hook",
-  "description": "Use when the daily reading-hook task fires or Agustin adjusts the reading-hook strategy: \"reading hook\", \"reading strategy\", probe/engagement history, starting a conversation about queued articles. Do not use for reading-list CRUD (saving, listing, marking read) \u2014 that is reading-list."
- },
- {
-  "name": "reading-list",
-  "description": "Use for the reading list itself: save an article to read later, list the queue, mark read/discarded/archive, find a past article, listen-sync, the sync-pages background task, or \"I read/finished X\". Triggers: \"add to reading list\", \"queue\", \"archive\", \"mark as read\", article URLs to save, reading-list skill paths or sync tasks. Do not use for RSS feed management (rss) or for the reading-hook strategy (reading-hook)."
- },
- {
-  "name": "reminders",
-  "description": "Use for Google Tasks / to-dos: add, list, mark done, organize reminders that are NOT tied to a routine activity. Triggers: \"remind me to\", \"add a task\", \"quick capture\", \"to-do\", task list. Do not use for routine/activity tracking, check-ins or weekly plans (routines), nor for calendar events (calendar). If routines is also relevant, routines is the one to load."
- },
- {
-  "name": "routines",
-  "description": "Use for activity routines: evening check-ins, weekly planning, dashboard, marking activities done/skipped, rescheduling, morning preview, logging spontaneous activities, and the daily sync/background tasks that touch routines. Triggers: \"check-in\", \"weekly plan\", \"did the workout\", \"mark as done\", dashboard, routine names (reading, workout, yoga, music). A notification from a routines sensor or a button tap inside a check-in also belongs here. Do not use for one-off reminders (reminders)."
- },
- {
-  "name": "rss",
-  "description": "Use for RSS feeds and news digests: add/remove feeds, scrape sources, fetch articles, the fetch-digest background task. Triggers: \"RSS\", \"feed\", \"digest\", \"add this source\", rss skill paths or digest tasks. Do not use for saving an article to the reading list (reading-list)."
- },
- {
-  "name": "share-markdown",
-  "description": "Use when markdown should be rendered to PDF and shared via Telegram. Triggers: \"render markdown\", \"convert to PDF\", \"send as PDF\", \"make a PDF of this\"."
- },
- {
-  "name": "skill-authoring",
-  "description": "Use when creating or editing a skill (SKILL.md, references, CLI scaffolding). Triggers: \"create a skill\", \"write a skill\", \"make a skill\", skill-evolution proposals, editing a skill's description or workflow. Do not use for following an existing skill's workflow."
- },
- {
-  "name": "study-planning",
-  "description": "Use for exam/course preparation with a plan and accountability: study plans, logging progress, lesson content into notes, driving a course quiz in the browser one question at a time (including each answer tap). Triggers: \"study plan\", \"I studied X\", \"what should I study\", \"do the quiz with me\", quiz option taps like `q3-C`. Do not use for language practice (japanese), music practice, or general routines."
- },
- {
-  "name": "system-environment",
-  "description": "Use for server resources and the harness's own behaviour: memory/disk/swap, OOM kills, freeing space, removing system packages, why a session closed or restarted, what the scheduler ran, which task changed a file. Triggers: \"memory usage\", \"disk is full\", \"clear the cache\", \"restart the stacks\", scheduler audits."
- },
- {
-  "name": "tachikoma-upgrade",
-  "description": "Use when upgrading tachikoma itself: \"apply updates\", \"upgrade tachikoma\", \"update yourself\", \"install the new version\", \"is there a new release\", \"apply the upgrade\", restart after upgrade, the upgrade_self tool refusing on a linked checkout. Do not use for updating libraries/dependencies (deps) or for releasing a new version."
- },
- {
-  "name": "tailscale",
-  "description": "Use for the Tailscale VPN to the home LAN: connect/disconnect the tailnet, tailscale status, reaching *.raspberry.local or Runtipi apps, Calibre library queries."
- },
- {
-  "name": "wallet",
-  "description": "Use for Wallet by BudgetBakers: logging an expense, purchase, income or transfer, account/category queries, recurring entries, statement diffs, a receipt/invoice image or screenshot of a transaction, monthly reconciliation, and any confirmation tap inside an expense entry flow. Triggers: \"spent\", \"paid\", \"bought\", \"log this\", \"register as\", receipt attachments, BudgetBakers SSO/login link. Do not use for reading the receipt only (media-processing)."
- },
- {
-  "name": "watch-later",
-  "description": "Use for the YouTube watch list: save a video, list the queue, recommendations, mark watched/discarded, summarize a video, \"done with the video\". Triggers: YouTube URLs, \"watch later\", \"something to watch\". Do not use for summarizing non-YouTube media the user sent (media-processing)."
- },
- {
-  "name": "web-search",
-  "description": "Use when the web must be searched or a page fetched and read: research a topic, current events, library/tool documentation, \"can you find\", \"look up\", \"research\", URLs to read. Triggers: research background tasks, firecrawl-style scraping. Do not use when the URL is just an article to save (reading-list) or needs a login (browser)."
- },
- {
-  "name": "zenki",
-  "description": "Use when running or monitoring Zenki on a project: \"run zenki\", \"start zenki\", zenki status/progress, add/create a delta through zenki, reviewing a change zenki just merged, detached-process notifications from zenki. Do not use for tachikoma upgrades or general git work."
- },
- {
-  "name": "workflow-authoring",
-  "description": "Use when creating or editing a workflow (numbered steps with instructions.md). Triggers: \"create a workflow\", \"write a workflow\", \"make a workflow\", new workflow. Do not use for running an existing workflow."
- }
+  {
+    "name": "anilist",
+    "description": "Use when Agustin wants to track anime or manga, manage his AniList, search anime, add/remove shows from his watch list, or get watch recommendations. Triggers: \"what should I watch\", AniList operations, seasonal anime, manga lists. Do not use for YouTube videos (watch-later) or for simply chatting about a show already tracked."
+  },
+  {
+    "name": "backup",
+    "description": "Use when managing database backups (status, create, restore) or discussing backup strategy. Triggers: \"backup\", \"database backup\", \"restore database\", \"backup status\", CouchDB export/restore. Do not use for wallet expense entry even when the wallet skill calls its own nightly backup reference \u2014 wallet covers that."
+  },
+  {
+    "name": "browser",
+    "description": "Use when a task needs a real browser session: logging into a service, filling a form, clicking through a flow, a screenshot, or reading a page that needs JS or an existing login. Triggers: \"open ... with agent-browser\", \"log in to\", \"fill out this form\", \"take a screenshot\", \"click through\", quiz/lesson driving, a login or SSO URL pasted as the message. Do not use for plain web research (web-search) or for reading a static article."
+  },
+  {
+    "name": "calendar",
+    "description": "Use when Agustin asks about his calendar or schedule directly: events on a date, appointments, free time, creating/moving a calendar event. Triggers: \"do I have anything on...\", \"what's on my calendar\", \"move it to 7pm\", \"create an event\". Do not use for routine/activity check-ins and weekly plans (routines) \u2014 routines calls calendar itself when needed."
+  },
+  {
+    "name": "deps",
+    "description": "Use for the tracked dependency manifest: check for updates, tool versions, update packages, track/untrack a dependency. Triggers: \"check for updates\", \"what version is X\", \"update deps\", \"are there new versions\", dependency background tasks. Do not use for upgrading tachikoma itself (tachikoma-upgrade)."
+  },
+  {
+    "name": "diagrams",
+    "description": "Use when a diagram must be rendered as an image (mermaid, flowchart, sequence, gantt) or sent via Telegram. Triggers: \"render this mermaid\", \"make a diagram\", \"turn this into a chart\". Not for images from text prompts (media-generation) or PDFs (share-markdown)."
+  },
+  {
+    "name": "elevenreader",
+    "description": "Use when something should be sent to the ElevenReader app for listening, or the Reader library is managed. Triggers: \"send to ElevenReader\", \"listen version\", \"make it listenable\", upload a PDF/article, list or delete Reader entries. Do not use for saving an article to read later (reading-list) unless listening is also requested."
+  },
+  {
+    "name": "japanese",
+    "description": "Use for Japanese practice or immersion exercises. Triggers: \"practice japanese\", nihongo, \u65e5\u672c\u8a9e, scenario practice. Not for anime tracking (anilist)."
+  },
+  {
+    "name": "katachi",
+    "description": "Use when working with katachi-enabled projects (seemux, tachikoma, zenki) ON THEIR SPECS/DELTAS: delta management, spec-driven development, project analysis, katachi workflow questions. Triggers: \"add a delta\", \"katachi\", \"spec\", \"delta\". Do not use just because the message contains file paths, a skill reference path, a <task> block, or instructions to read a file \u2014 those are harness text, not katachi work; pick the skill the task is actually about."
+  },
+  {
+    "name": "linkedin",
+    "description": "Use for managing Agustin's LinkedIn account through the browser: connection requests, messages, people suggestions."
+  },
+  {
+    "name": "media-generation",
+    "description": "Use when NEW images or audio/voice messages must be created. Triggers: \"generate an image\", \"create a picture\", \"edit this image\", \"make a voice message\", \"say this in audio\", TTS, \"send me a voice note\". Do not use to analyze or transcribe media the user sent (media-processing)."
+  },
+  {
+    "name": "media-processing",
+    "description": "Use when the user SENT media to be analyzed or transcribed: an image, photo, screenshot, receipt, voice message, audio, video, PDF or YouTube URL. Triggers: \"analyze this image\", \"read this receipt\", \"describe this\", \"transcribe\", \"summarize this video\", \"process this PDF\", or an <attachments> block with a file. Also for digest/filter generation over articles. Do not use to create media (media-generation). When a receipt is sent to log an expense, pick wallet (plus media-processing only if the receipt text must be read first)."
+  },
+  {
+    "name": "presentation-builder",
+    "description": "Use when planning, writing or reviewing a talk or slide deck. Triggers: \"plan a talk\", \"slides\", \"presentation\", \"skeleton review\". Do not use for a meeting, a reminder about a meeting, or general notes \u2014 \"meeting\" alone is not a talk."
+  },
+  {
+    "name": "reading-hook",
+    "description": "Use when the daily reading-hook task fires or Agustin adjusts the reading-hook strategy: \"reading hook\", \"reading strategy\", probe/engagement history, starting a conversation about queued articles. Do not use for reading-list CRUD (saving, listing, marking read) \u2014 that is reading-list."
+  },
+  {
+    "name": "reading-list",
+    "description": "Use for the reading list itself: save an article to read later, list the queue, mark read/discarded/archive, find a past article, listen-sync, the sync-pages background task, or \"I read/finished X\". Triggers: \"add to reading list\", \"queue\", \"archive\", \"mark as read\", article URLs to save, reading-list skill paths or sync tasks. Do not use for RSS feed management (rss) or for the reading-hook strategy (reading-hook)."
+  },
+  {
+    "name": "reminders",
+    "description": "Use for Google Tasks / to-dos: add, list, mark done, organize reminders that are NOT tied to a routine activity. Triggers: \"remind me to\", \"add a task\", \"quick capture\", \"to-do\", task list. Do not use for routine/activity tracking, check-ins or weekly plans (routines), nor for calendar events (calendar). If routines is also relevant, routines is the one to load."
+  },
+  {
+    "name": "routines",
+    "description": "Use for activity routines: evening check-ins, weekly planning, dashboard, marking activities done/skipped, rescheduling, morning preview, logging spontaneous activities, and the daily sync/background tasks that touch routines. Triggers: \"check-in\", \"weekly plan\", \"did the workout\", \"mark as done\", dashboard, routine names (reading, workout, yoga, music). A notification from a routines sensor or a button tap inside a check-in also belongs here. Do not use for one-off reminders (reminders)."
+  },
+  {
+    "name": "rss",
+    "description": "Use for RSS feeds and news digests: add/remove feeds, scrape sources, fetch articles, the fetch-digest background task. Triggers: \"RSS\", \"feed\", \"digest\", \"add this source\", rss skill paths or digest tasks. Do not use for saving an article to the reading list (reading-list)."
+  },
+  {
+    "name": "share-markdown",
+    "description": "Use when markdown should be rendered to PDF and shared via Telegram. Triggers: \"render markdown\", \"convert to PDF\", \"send as PDF\", \"make a PDF of this\"."
+  },
+  {
+    "name": "skill-authoring",
+    "description": "Use when creating or editing a skill (SKILL.md, references, CLI scaffolding). Triggers: \"create a skill\", \"write a skill\", \"make a skill\", skill-evolution proposals, editing a skill's description or workflow. Do not use for following an existing skill's workflow."
+  },
+  {
+    "name": "study-planning",
+    "description": "Use for exam/course preparation with a plan and accountability: study plans, logging progress, lesson content into notes, driving a course quiz in the browser one question at a time (including each answer tap). Triggers: \"study plan\", \"I studied X\", \"what should I study\", \"do the quiz with me\", quiz option taps like `q3-C`. Do not use for language practice (japanese), music practice, or general routines."
+  },
+  {
+    "name": "system-environment",
+    "description": "Use for server resources and the harness's own behaviour: memory/disk/swap, OOM kills, freeing space, removing system packages, why a session closed or restarted, what the scheduler ran, which task changed a file. Triggers: \"memory usage\", \"disk is full\", \"clear the cache\", \"restart the stacks\", scheduler audits."
+  },
+  {
+    "name": "tachikoma-upgrade",
+    "description": "Use when upgrading tachikoma itself: \"apply updates\", \"upgrade tachikoma\", \"update yourself\", \"install the new version\", \"is there a new release\", \"apply the upgrade\", restart after upgrade, the upgrade_self tool refusing on a linked checkout. Do not use for updating libraries/dependencies (deps) or for releasing a new version."
+  },
+  {
+    "name": "tailscale",
+    "description": "Use for the Tailscale VPN to the home LAN: connect/disconnect the tailnet, tailscale status, reaching *.raspberry.local or Runtipi apps, Calibre library queries."
+  },
+  {
+    "name": "wallet",
+    "description": "Use for Wallet by BudgetBakers: logging an expense, purchase, income or transfer, account/category queries, recurring entries, statement diffs, a receipt/invoice image or screenshot of a transaction, monthly reconciliation, and any confirmation tap inside an expense entry flow. Triggers: \"spent\", \"paid\", \"bought\", \"log this\", \"register as\", receipt attachments, BudgetBakers SSO/login link. Do not use for reading the receipt only (media-processing)."
+  },
+  {
+    "name": "watch-later",
+    "description": "Use for the YouTube watch list: save a video, list the queue, recommendations, mark watched/discarded, summarize a video, \"done with the video\". Triggers: YouTube URLs, \"watch later\", \"something to watch\". Do not use for summarizing non-YouTube media the user sent (media-processing)."
+  },
+  {
+    "name": "web-search",
+    "description": "Use when the web must be searched or a page fetched and read: research a topic, current events, library/tool documentation, \"can you find\", \"look up\", \"research\", URLs to read. Triggers: research background tasks, firecrawl-style scraping. Do not use when the URL is just an article to save (reading-list) or needs a login (browser)."
+  },
+  {
+    "name": "zenki",
+    "description": "Use when running or monitoring Zenki on a project: \"run zenki\", \"start zenki\", zenki status/progress, add/create a delta through zenki, reviewing a change zenki just merged, detached-process notifications from zenki. Do not use for tachikoma upgrades or general git work."
+  },
+  {
+    "name": "workflow-authoring",
+    "description": "Use when creating or editing a workflow (numbered steps with instructions.md). Triggers: \"create a workflow\", \"write a workflow\", \"make a workflow\", new workflow. Do not use for running an existing workflow."
+  }
 ]

@@ -184,30 +184,30 @@ clearly the right call; when unsure, prefer "continue" (or "shift" for a clearly
 
 ```json
 {
- "topic_finished": {
-  "type": "noul",
-  "instructions": "Had the conversation's current topic reached a natural FINISH before the candidate message? (work completed or question answered, user acknowledged, no open thread)",
-  "criteria": {
-   "true": "Wrapped up: nothing is waiting on the user or the assistant.",
-   "false": "Open: a question is awaiting an answer, a task is partway, or a step is pending."
+  "topic_finished": {
+    "type": "noul",
+    "instructions": "Had the conversation's current topic reached a natural FINISH before the candidate message? (work completed or question answered, user acknowledged, no open thread)",
+    "criteria": {
+      "true": "Wrapped up: nothing is waiting on the user or the assistant.",
+      "false": "Open: a question is awaiting an answer, a task is partway, or a step is pending."
+    }
+  },
+  "continues_thread": {
+    "type": "noul",
+    "instructions": "Does the candidate message follow on from the assistant's last turn (a reply, an answer, a reaction with a follow-up, a quoted reply to the open thread)?",
+    "criteria": {
+      "true": "It responds directly to what the assistant last said or asked.",
+      "false": "It changes subject or starts something else."
+    }
+  },
+  "returns_to_main": {
+    "type": "noul",
+    "instructions": "A side task (checkpoint) is in flight. Does the candidate message return to the main conversation that came before the side task \u2014 by ending the side task, or by continuing the earlier main topic?",
+    "criteria": {
+      "true": "It closes or leaves the side task and resumes the earlier main line.",
+      "false": "It is another turn of the side task, or a genuinely new topic."
+    }
   }
- },
- "continues_thread": {
-  "type": "noul",
-  "instructions": "Does the candidate message follow on from the assistant's last turn (a reply, an answer, a reaction with a follow-up, a quoted reply to the open thread)?",
-  "criteria": {
-   "true": "It responds directly to what the assistant last said or asked.",
-   "false": "It changes subject or starts something else."
-  }
- },
- "returns_to_main": {
-  "type": "noul",
-  "instructions": "A side task (checkpoint) is in flight. Does the candidate message return to the main conversation that came before the side task \u2014 by ending the side task, or by continuing the earlier main topic?",
-  "criteria": {
-   "true": "It closes or leaves the side task and resumes the earlier main line.",
-   "false": "It is another turn of the side task, or a genuinely new topic."
-  }
- }
 }
 ```
 

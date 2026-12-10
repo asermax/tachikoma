@@ -15,32 +15,33 @@ Cost is not a reason to switch or to stay: Jev would cost about **$0.25–$0.29/
 ## Premise corrections found while reading the sources
 
 1. **The classifier tier is not glm-5.3-flash today.** `.tachikoma/config.toml:17` sets `classifier = "zai/glm-5.4:low"` since commit 15f1304cb (2026-11-24). It was glm-5.3-flash from 2026-08-28 (61b7f4fa7) to 11-23. So the "baseline" in this report is a mix: flash for most of the data, glm-5.4:low for the last two weeks.
-2. **"11,889 turns" counts assistant messages, not classifier calls.** November reconciles exactly (11,888 deduped assistant messages), but `suggest.js` runs once per *user* turn: November had **2,226 deduped user turns**, of which **1,418 are genuine** (998 in main sessions) — the other 808 are memory/skill-evolution fork prompts that `isForking()` skips. Cost is given on all bases.
+2. **"11,889 turns" counts assistant messages, not classifier calls.** November reconciles exactly (11,888 deduped assistant messages), but `suggest.js` runs once per _user_ turn: November had **2,226 deduped user turns**, of which **1,418 are genuine** (998 in main sessions) — the other 808 are memory/skill-evolution fork prompts that `isForking()` skips. Cost is given on all bases.
 3. `convertToLlm` (`core/messages.js`) maps custom messages, branch summaries and previously injected skill bodies into the classifier's conversation as user text. The GLM classifier therefore sees far more boilerplate than the 16 "messages" suggests; Jev was given an abbreviated form (see method).
 
 ## 1. Dataset
 
 **Sessions** (filenames ≥ 2026-10-01): 2,964 files, 309 MB.
 
-| | raw | deduped on top-level `id` (first wins) | inflation |
-|---|---|---|---|
-| lines | 260,554 | 108,483 entries | 152,071 skipped (58%) |
-| user messages | 14,315 | 5,169 | 2.77× |
-| assistant messages | 84,575 | 27,685 | 3.06× |
-| skill-content custom messages | — | 2,335 | — |
+|                               | raw     | deduped on top-level `id` (first wins) | inflation             |
+| ----------------------------- | ------- | -------------------------------------- | --------------------- |
+| lines                         | 260,554 | 108,483 entries                        | 152,071 skipped (58%) |
+| user messages                 | 14,315  | 5,169                                  | 2.77×                 |
+| assistant messages            | 84,575  | 27,685                                 | 3.06×                 |
+| skill-content custom messages | —       | 2,335                                  | —                     |
 
 History for every record was rebuilt by walking `parentId` from the turn, never by reading a file linearly. Unresolved parents: 0.
 
 **Turn strata** (5,169 user entries; 32 negatives had no assistant reply; fork prompts "We just finished the conversation above…" removed because the classifier never runs on them):
 
-| stratum | all | non-fork (evaluated) |
-|---|---|---|
-| injection turns (a skill-content message followed) | 2,335 | 2,310 |
-| miss turns (no injection, skill used) | 440 | 334 |
-| negative turns (neither) | 2,394 | 577 |
-| fork prompts | 1,916 | — |
+| stratum                                            | all   | non-fork (evaluated) |
+| -------------------------------------------------- | ----- | -------------------- |
+| injection turns (a skill-content message followed) | 2,335 | 2,310                |
+| miss turns (no injection, skill used)              | 440   | 334                  |
+| negative turns (neither)                           | 2,394 | 577                  |
+| fork prompts                                       | 1,916 | —                    |
 
 **Skill records scored: 1,250** (600 stratified + 650 purely random), 961 after fork exclusion.
+
 - Stratified set (448 kept): 300 injection turns capped per skill (1–16 each so all 24 skills with history appear), 150 miss, 150 negative.
 - Random set (513 kept): 400 injection / 77 miss / 36 negative, drawn unstratified; this is the unbiased population estimate. 347 are main-session turns.
 - Most "negative" turns were fork prompts (1,810 of 2,387), which is why only 36 negatives remain in the random set — the false-positive rate rests on a small cell.
@@ -50,6 +51,7 @@ History for every record was rebuilt by walking `parentId` from the turn, never 
 **Truth proxies.** `truth_used` = skill directory path in a tool call (`skills/<name>/`), `start_workflow.skill_name`, or `delegate_to_agent` agent prefix, within the next 5 assistant turns. Caveat that materially affects the comparison: routines workflows touch `skills/calendar/` and `skills/reminders/`, so of 43 turns labelled `calendar` all but 2 also carry `routines`; a single-pick classifier is penalized for that.
 
 **Boundary ground truth.**
+
 - Logs: 76 raw lines with component "boundary", **71 unique** (5 duplicated by log rotation): 32 "branch collapsed", 27 "topic shifted", 12 "tangent summarized to checkpoint". They cover only **2026-12-02 02:59Z to 2026-12-09 04:20Z**; there are no logs at all between 06-14 and 12-02. No line records the decision itself ("topic-shift classification" is debug-level) and no line marks a set-checkpoint start.
 - Transcripts: since Oct 1, 46 auto shifts, 16 summarize-to-checkpoint returns, 245 tangent starts (set-checkpoint). 204 session-opening "root" summaries were initially mistaken for shifts and removed. Structural classification agreed with the logs on **38/38** collapse events. Three shifts inside the log window have no matching log line.
 - Evaluation set: 272 cases (log window: 31 shift, 30 set-checkpoint, 12 summarize, 60 continue; earlier weeks: 15, 60, 4, 60). After removing 37 fork prompts and 1 unreadable case: **234 hand-labelled**.
@@ -67,16 +69,16 @@ History for every record was rebuilt by walking `parentId` from the turn, never 
 
 Random set, n = 513 (non-fork). "pop-w" reweights the three strata to population (2,310 / 334 / 577). "main" = main-session turns only (n = 347). P/R/F1 are micro over skill sets; exact = predicted set equals truth set.
 
-| row | P | R | F1 | exact-set | inject rate | pop-w F1 | main F1 | latency p50/p95 (ms) | avg input tokens | $/1k calls | $/mo @11,889 | $/mo @1,600 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Baseline GLM | 0.716 | 0.736 | **0.726** | 0.554 | 78% | **0.740** | 0.555 | not measured | not measured | not measured | — | — |
-| Jev Choice top-1, N=4 | 0.748 | 0.698 | **0.722** | 0.604 | 86% | 0.700 | **0.694** | 92 / 135 | 4,131 | 0.1735 | 2.07 | 0.28 |
-| Jev Choice top-1, N=8 | 0.730 | 0.698 | 0.714 | 0.589 | 88% | 0.688 | 0.680 | 94 / 152 | 4,402 | 0.1849 | 2.20 | 0.30 |
-| Jev Choice top-1, N=16 | 0.731 | 0.700 | 0.715 | 0.587 | 88% | 0.688 | 0.679 | 96 / 138 | 4,863 | 0.2042 | 2.43 | 0.33 |
-| Jev per-skill Noul ≥0.5, N=4 | 0.607 | 0.740 | 0.667 | 0.464 | 81% | 0.647 | 0.586 | 95 / 144 | 5,871 | 0.2466 | 2.93 | 0.39 |
-| Jev per-skill Noul ≥0.5, N=8 | 0.611 | 0.767 | 0.680 | 0.478 | 82% | 0.659 | 0.610 | 98 / 145 | 6,142 | 0.2580 | 3.07 | 0.41 |
-| Jev per-skill Noul ≥0.5, N=16 | 0.616 | 0.770 | 0.684 | 0.491 | 83% | 0.660 | 0.617 | 101 / 156 | 6,603 | 0.2773 | 3.30 | 0.44 |
-| Jev per-skill Noul ≥0.7, N=16 | 0.730 | 0.704 | 0.717 | 0.567 | 72% | 0.711 | 0.638 | 101 / 156 | 6,603 | 0.2773 | 3.30 | 0.44 |
+| row                           | P     | R     | F1        | exact-set | inject rate | pop-w F1  | main F1   | latency p50/p95 (ms) | avg input tokens | $/1k calls   | $/mo @11,889 | $/mo @1,600 |
+| ----------------------------- | ----- | ----- | --------- | --------- | ----------- | --------- | --------- | -------------------- | ---------------- | ------------ | ------------ | ----------- |
+| Baseline GLM                  | 0.716 | 0.736 | **0.726** | 0.554     | 78%         | **0.740** | 0.555     | not measured         | not measured     | not measured | —            | —           |
+| Jev Choice top-1, N=4         | 0.748 | 0.698 | **0.722** | 0.604     | 86%         | 0.700     | **0.694** | 92 / 135             | 4,131            | 0.1735       | 2.07         | 0.28        |
+| Jev Choice top-1, N=8         | 0.730 | 0.698 | 0.714     | 0.589     | 88%         | 0.688     | 0.680     | 94 / 152             | 4,402            | 0.1849       | 2.20         | 0.30        |
+| Jev Choice top-1, N=16        | 0.731 | 0.700 | 0.715     | 0.587     | 88%         | 0.688     | 0.679     | 96 / 138             | 4,863            | 0.2042       | 2.43         | 0.33        |
+| Jev per-skill Noul ≥0.5, N=4  | 0.607 | 0.740 | 0.667     | 0.464     | 81%         | 0.647     | 0.586     | 95 / 144             | 5,871            | 0.2466       | 2.93         | 0.39        |
+| Jev per-skill Noul ≥0.5, N=8  | 0.611 | 0.767 | 0.680     | 0.478     | 82%         | 0.659     | 0.610     | 98 / 145             | 6,142            | 0.2580       | 3.07         | 0.41        |
+| Jev per-skill Noul ≥0.5, N=16 | 0.616 | 0.770 | 0.684     | 0.491     | 83%         | 0.660     | 0.617     | 101 / 156            | 6,603            | 0.2773       | 3.30         | 0.44        |
+| Jev per-skill Noul ≥0.7, N=16 | 0.730 | 0.704 | 0.717     | 0.567     | 72%         | 0.711     | 0.638     | 101 / 156            | 6,603            | 0.2773       | 3.30         | 0.44        |
 
 Cost at the true call basis (one call per genuine user turn, November = 1,418; main only = 998): Choice N=4 **$0.25 / $0.17** per month, N=16 **$0.29 / $0.20**. About 250 of every request's tokens are fixed overhead (a 100-token request bills 351). Total spend for this whole evaluation: **$1.79 over 7,772 calls**.
 
@@ -86,28 +88,28 @@ On the stratified set (rare skills over-represented, n = 448) the order flips: b
 
 **Probability-threshold sweep** (random set; baseline P 0.716 / R 0.736 / F1 0.726):
 
-| variant | t=0.2 | 0.3 | 0.4 | 0.5 | 0.6 | 0.7 | 0.8 |
-|---|---|---|---|---|---|---|---|
+| variant           | t=0.2       | 0.3         | 0.4         | 0.5         | 0.6         | 0.7         | 0.8         |
+| ----------------- | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- | ----------- |
 | Choice N=4 P/R/F1 | .64/.73/.68 | .70/.72/.71 | .74/.69/.71 | .76/.65/.70 | .79/.63/.70 | .80/.60/.69 | .83/.57/.68 |
-| Choice N=16 | .64/.76/.69 | .70/.73/.71 | .72/.70/.71 | .74/.66/.70 | .77/.63/.70 | .79/.62/.69 | .82/.58/.68 |
-| Noul N=4 | .35/.87/.50 | .47/.82/.60 | .56/.80/.66 | .61/.74/.67 | .68/.72/.70 | .73/.68/.70 | .78/.58/.66 |
-| Noul N=16 | .35/.88/.50 | .46/.84/.60 | .55/.81/.65 | .62/.77/.68 | .66/.73/.69 | .73/.70/.72 | .77/.61/.68 |
+| Choice N=16       | .64/.76/.69 | .70/.73/.71 | .72/.70/.71 | .74/.66/.70 | .77/.63/.70 | .79/.62/.69 | .82/.58/.68 |
+| Noul N=4          | .35/.87/.50 | .47/.82/.60 | .56/.80/.66 | .61/.74/.67 | .68/.72/.70 | .73/.68/.70 | .78/.58/.66 |
+| Noul N=16         | .35/.88/.50 | .46/.84/.60 | .55/.81/.65 | .62/.77/.68 | .66/.73/.69 | .73/.70/.72 | .77/.61/.68 |
 
 Where it crosses the baseline: **precision** — Choice from t ≥ 0.4, Noul only at t ≥ 0.7. **Recall** — Choice never; Noul only at t ≤ 0.5. **F1 — never on either variant.** Jev's best point is top-1 at N=4 (0.722, −0.004) or Noul t=0.7 at N=16 (0.717, −0.009), i.e. inside the noise band. There is no operating point at which Jev is clearly more accurate, and none at which it is clearly less.
 
 **What each side gets wrong** (all 961 scored records):
 
-| skill | truth | GLM hit | Jev N16 hit | GLM selected | Jev selected |
-|---|---|---|---|---|---|
-| wallet | 156 | 100 | 112 | 132 | 137 |
-| routines | 155 | 96 | 145 | 130 | 174 |
-| reading-list | 127 | 91 | 72 | 109 | 90 |
-| rss | 98 | 80 | 91 | 97 | 117 |
-| backup | 53 | 47 | 49 | 48 | 51 |
-| reminders | 50 | 25 | 2 | 36 | 10 |
-| calendar | 43 | 18 | 0 | 20 | 0 |
-| watch-later | 39 | 36 | 24 | 39 | 26 |
-| media-processing | 25 | 2 | 2 | 44 | 14 |
+| skill            | truth | GLM hit | Jev N16 hit | GLM selected | Jev selected |
+| ---------------- | ----- | ------- | ----------- | ------------ | ------------ |
+| wallet           | 156   | 100     | 112         | 132          | 137          |
+| routines         | 155   | 96      | 145         | 130          | 174          |
+| reading-list     | 127   | 91      | 72          | 109          | 90           |
+| rss              | 98    | 80      | 91          | 97           | 117          |
+| backup           | 53    | 47      | 49          | 48           | 51           |
+| reminders        | 50    | 25      | 2           | 36           | 10           |
+| calendar         | 43    | 18      | 0           | 20           | 0            |
+| watch-later      | 39    | 36      | 24          | 39           | 26           |
+| media-processing | 25    | 2       | 2           | 44           | 14           |
 
 - GLM injects `media-processing` on nearly every receipt (44 picks, 25 uses) and pairs it with `wallet`; Jev picks `wallet` alone. Both score 2 on media-processing because the proxy never sees it being "used".
 - Jev effectively never selects `calendar` (0/43) or `reminders` (2/50), and over-selects `routines` (174 vs 155) — but 41 of the 43 calendar labels are routines turns, so this is largely the label artifact described above.
@@ -122,37 +124,37 @@ Hand-labelled n = 234 (log window 120, earlier weeks 114). Rows = my label, colu
 
 **Baseline GLM vs truth (all 234)**
 
-| truth \ GLM | cont | setck | shift | summ | n |
-|---|---|---|---|---|---|
-| continue | 81 | 1 | 5 | 4 | 91 |
-| set-checkpoint | 0 | 34 | 1 | 0 | 35 |
-| shift | 1 | 55 | 40 | 1 | 97 |
-| summarize | 1 | 0 | 0 | 10 | 11 |
+| truth \ GLM    | cont | setck | shift | summ | n   |
+| -------------- | ---- | ----- | ----- | ---- | --- |
+| continue       | 81   | 1     | 5     | 4    | 91  |
+| set-checkpoint | 0    | 34    | 1     | 0    | 35  |
+| shift          | 1    | 55    | 40    | 1    | 97  |
+| summarize      | 1    | 0     | 0     | 10   | 11  |
 
 Exact 165/234 = **0.705**; within acceptable set 188/234 = 0.803.
 
 **Jev vs truth (all 234)**
 
-| truth \ Jev | cont | setck | shift | summ | n |
-|---|---|---|---|---|---|
-| continue | 70 | 2 | 16 | 3 | 91 |
-| set-checkpoint | 11 | 19 | 5 | 0 | 35 |
-| shift | 6 | 19 | 72 | 0 | 97 |
-| summarize | 5 | 0 | 5 | 1 | 11 |
+| truth \ Jev    | cont | setck | shift | summ | n   |
+| -------------- | ---- | ----- | ----- | ---- | --- |
+| continue       | 70   | 2     | 16    | 3    | 91  |
+| set-checkpoint | 11   | 19    | 5     | 0    | 35  |
+| shift          | 6    | 19    | 72    | 0    | 97  |
+| summarize      | 5    | 0     | 5     | 1    | 11  |
 
 Exact 162/234 = **0.692**; within acceptable set 181/234 = 0.774.
 
-| subset | n | GLM exact | Jev exact | GLM acceptable | Jev acceptable |
-|---|---|---|---|---|---|
-| all | 234 | 0.705 | 0.692 | 0.803 | 0.774 |
-| log-grounded window | 120 | 0.767 | 0.708 | 0.858 | 0.775 |
-| earlier weeks (no logs) | 114 | 0.640 | 0.675 | 0.746 | 0.772 |
-| turns GLM left on "continue" | 83 | 0.976 | 0.819 | 1.000 | 0.855 |
-| non-continue decisions | 151 | 0.556 | 0.623 | 0.695 | 0.728 |
+| subset                       | n   | GLM exact | Jev exact | GLM acceptable | Jev acceptable |
+| ---------------------------- | --- | --------- | --------- | -------------- | -------------- |
+| all                          | 234 | 0.705     | 0.692     | 0.803          | 0.774          |
+| log-grounded window          | 120 | 0.767     | 0.708     | 0.858          | 0.775          |
+| earlier weeks (no logs)      | 114 | 0.640     | 0.675     | 0.746          | 0.772          |
+| turns GLM left on "continue" | 83  | 0.976     | 0.819     | 1.000          | 0.855          |
+| non-continue decisions       | 151 | 0.556     | 0.623     | 0.695          | 0.728          |
 
 **Is n too small to conclude? Yes.** The overall gap is 3 cases out of 234. Two cells drive everything and each has 9–14 examples: Jev recognizes summarize-to-checkpoint in **1 of 11** cases (it says continue 5, shift 5), and calls "shift" where the topic was open and the prompt asks for set-checkpoint. GLM's dominant error is the mirror image: it says set-checkpoint where the previous topic had finished and the prompt asks for shift (55 of 97). The "continue" row is partly circular for GLM (those turns were sampled because nothing later happened). One-sided disagreements: 71, of which GLM right 39, Jev right 32; both wrong 14.
 
-Under the task's outcome-defined truth (an executed shift *is* truth) GLM scores 100% by construction and Jev agrees with the executed outcome on 25/31 shifts, 12/30 set-checkpoints and 2/12 summarizes in the log window — that number only measures agreement, not accuracy, which is why I labelled by hand.
+Under the task's outcome-defined truth (an executed shift _is_ truth) GLM scores 100% by construction and Jev agrees with the executed outcome on 25/31 shifts, 12/30 set-checkpoints and 2/12 summarizes in the log window — that number only measures agreement, not accuracy, which is why I labelled by hand.
 
 ## 4. Disagreements — 10 concrete cases
 
@@ -183,6 +185,7 @@ Under the task's outcome-defined truth (an executed shift *is* truth) GLM scores
 - Not a cost decision: ~$0.43/month at November's genuine volume for both classifiers combined, versus a GLM tier whose marginal cost is $0 on the current plan (glm-5.4 cost fields are 0 in models-store; flash list price is $0.15/M input).
 
 **Could not be measured**
+
 - Baseline latency and token usage (the side-run's usage is not logged anywhere).
 - True usefulness of an injection: truth is "was used", which injection itself causes; GLM's precision is inflated by that, Jev's is not.
 - `media-processing`, `web-search`, `browser` use: their tools are extension tools, so the proxy undercounts them for both models.

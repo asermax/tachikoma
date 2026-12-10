@@ -13,21 +13,21 @@
 
 Jev N=4 Choice top-1, corrected labels, random set n=513 (200 errors). "F1 pts" = pop-weighted F1 gained if that cluster alone were predicted perfectly. Priority order: proxy → background → reminders/routines/calendar → confirm-tap → false-inject → defensible → other.
 
-| cluster | random n | F1 pts | exact pts | GLM F1 on same turns | all 961 n | what it is |
-|---|---|---|---|---|---|---|
-| a. background multi-label shortfall | 46 | **+0.073** | +0.082 | 0.876 | 60 | Task prompt names 2–3 skills (`rss`+`media-processing`, `routines`+`reading-list`+`watch-later`, `wallet`+`backup`); Jev returns one |
-| c. reminders/routines/calendar | 37 | **+0.060** | +0.069 | 0.536 | 83 | Truth is `{calendar, reminders, routines}` on routine-sensor notifications; both classifiers return `routines` only. Includes 7 turns where truth is `[]` and both picked `routines` (unused injection) |
-| g. wrong skill (main session) | 28 | +0.037 | +0.051 | 0.163 | 60 | e.g. receipt → `media-processing` instead of `wallet` (x0005); "done with the third video" → `watch-later` instead of `study-planning` (x0021) |
-| a. background wrong pick | 14 | +0.026 | +0.025 | 0.929 | 24 | `sync-pages.md` tasks → `katachi` (x0063, x0072, x0091 …) or nothing (x0163) |
-| d. false injection on negatives | 13 | +0.022 | +0.051 | 0.000 | 28 | `katachi` on system-prompt talk (x0516), `rss` on notifications (x0616…). Jev injects on 13/36 negatives; GLM on 0/36 (by construction: negatives were sampled where GLM injected nothing) |
-| g. same skill as GLM, unused | 25 | +0.019 | +0.045 | 0.000 | 47 | Both picked `wallet` on a confirm tap that led nowhere (x0001). Proxy artifact, not a Jev error |
-| g. Jev abstains | 12 | +0.016 | +0.022 | 0.762 | 36 | "yup" after a reading-list audit → `[]` (x0222); quiz answers → `[]` (x0020) |
-| b. confirm-tap / short reply | 13 | +0.014 | +0.024 | 0.250 | 31 | 👍 inside a wallet flow → `[]` (x0068, x0403); "didn't work, let's restore" → `backup` (x0119, defensible) |
-| f. defensible adjacent pick | 4 | +0.010 | +0.007 | 0.333 | 9 | reading-hook ↔ reading-list, elevenreader ↔ reading-list |
-| e. proxy wrong (extension-tool skill) | 5 | +0.008 | +0.009 | 0.600 | 18 | Now credited (see §2); Jev lost these before the fix only partly |
-| g. multi-label, main session | 3 | +0.004 | +0.005 | 0.500 | 12 | |
+| cluster                               | random n | F1 pts     | exact pts | GLM F1 on same turns | all 961 n | what it is                                                                                                                                                                                              |
+| ------------------------------------- | -------- | ---------- | --------- | -------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a. background multi-label shortfall   | 46       | **+0.073** | +0.082    | 0.876                | 60        | Task prompt names 2–3 skills (`rss`+`media-processing`, `routines`+`reading-list`+`watch-later`, `wallet`+`backup`); Jev returns one                                                                    |
+| c. reminders/routines/calendar        | 37       | **+0.060** | +0.069    | 0.536                | 83        | Truth is `{calendar, reminders, routines}` on routine-sensor notifications; both classifiers return `routines` only. Includes 7 turns where truth is `[]` and both picked `routines` (unused injection) |
+| g. wrong skill (main session)         | 28       | +0.037     | +0.051    | 0.163                | 60        | e.g. receipt → `media-processing` instead of `wallet` (x0005); "done with the third video" → `watch-later` instead of `study-planning` (x0021)                                                          |
+| a. background wrong pick              | 14       | +0.026     | +0.025    | 0.929                | 24        | `sync-pages.md` tasks → `katachi` (x0063, x0072, x0091 …) or nothing (x0163)                                                                                                                            |
+| d. false injection on negatives       | 13       | +0.022     | +0.051    | 0.000                | 28        | `katachi` on system-prompt talk (x0516), `rss` on notifications (x0616…). Jev injects on 13/36 negatives; GLM on 0/36 (by construction: negatives were sampled where GLM injected nothing)              |
+| g. same skill as GLM, unused          | 25       | +0.019     | +0.045    | 0.000                | 47        | Both picked `wallet` on a confirm tap that led nowhere (x0001). Proxy artifact, not a Jev error                                                                                                         |
+| g. Jev abstains                       | 12       | +0.016     | +0.022    | 0.762                | 36        | "yup" after a reading-list audit → `[]` (x0222); quiz answers → `[]` (x0020)                                                                                                                            |
+| b. confirm-tap / short reply          | 13       | +0.014     | +0.024    | 0.250                | 31        | 👍 inside a wallet flow → `[]` (x0068, x0403); "didn't work, let's restore" → `backup` (x0119, defensible)                                                                                              |
+| f. defensible adjacent pick           | 4        | +0.010     | +0.007    | 0.333                | 9         | reading-hook ↔ reading-list, elevenreader ↔ reading-list                                                                                                                                                |
+| e. proxy wrong (extension-tool skill) | 5        | +0.008     | +0.009    | 0.600                | 18        | Now credited (see §2); Jev lost these before the fix only partly                                                                                                                                        |
+| g. multi-label, main session          | 3        | +0.004     | +0.005    | 0.500                | 12        |                                                                                                                                                                                                         |
 
-Reading: the two largest clusters (a + c, 83 of 200 errors, 0.13 F1 points) are **structural** — a single-pick decision against a multi-label truth that the GLM classifier itself produces by injecting several skills which then all get "used". The `katachi` misread the morning report flagged is real but small (14 + ~8 turns). Confirm-taps are a small cluster for Jev (13; Jev is actually *better* than GLM there: F1 0.80 vs 0.63 on the 33 tap turns).
+Reading: the two largest clusters (a + c, 83 of 200 errors, 0.13 F1 points) are **structural** — a single-pick decision against a multi-label truth that the GLM classifier itself produces by injecting several skills which then all get "used". The `katachi` misread the morning report flagged is real but small (14 + ~8 turns). Confirm-taps are a small cluster for Jev (13; Jev is actually _better_ than GLM there: F1 0.80 vs 0.63 on the 33 tap turns).
 
 By turn shape (random set): scheduled-task prompts n=166, Jev 0.762 vs GLM 0.937; notifications n=256, 0.750 vs 0.848; taps n=33, **0.800 vs 0.630**; short replies n=33, 0.750 vs 0.500.
 
@@ -37,12 +37,12 @@ By turn shape (random set): scheduled-task prompts n=166, Jev 0.762 vs GLM 0.937
 
 I walked the 5 assistant turns after each of the 5,169 user turns and credited extension-tool skills when their tools were called: `upgrade_self`/`restart_self` → tachikoma-upgrade; `firecrawl_*`, `zai_web_*` → web-search; `mcp__send-file__send_file` → share-markdown; `zai_vision_*` → media-processing; `agent-browser …` in bash → browser. Credit is given **only when no other catalog skill was used in the span** (RSS fetch-digest calls firecrawl incidentally; the study-planning quiz drives agent-browser itself), which keeps the fix to cases where the extension skill was the plausible driver. Result: 133 turns gain a label (browser 88, web-search 32, tachikoma-upgrade 13); 18 negatives become misses (population 2,310 / 334 / 577 → 2,310 / 352 / 559). In the scored sample 44 records change (browser 22, web-search 13, tachikoma-upgrade 9). `zai_vision_*` never appears in the transcripts, so media-processing stays invisible (0/21 hits for every classifier).
 
-| random 513 | old proxy pop-w F1 / exact | corrected pop-w F1 / exact |
-|---|---|---|
-| GLM stored (flash to Nov 23, 5.4:low since) | 0.740 / 0.620 | 0.730 / 0.594 |
-| GLM glm-5.4:low replay (today) | 0.742 / 0.591 | 0.763 / 0.605 |
-| Jev V0 (N=4 top-1) | 0.700 / 0.601 | 0.714 / 0.610 |
-| Jev V0 + task-path rule | **0.764 / 0.641** | **0.776 / 0.652** |
+| random 513                                  | old proxy pop-w F1 / exact | corrected pop-w F1 / exact |
+| ------------------------------------------- | -------------------------- | -------------------------- |
+| GLM stored (flash to Nov 23, 5.4:low since) | 0.740 / 0.620              | 0.730 / 0.594              |
+| GLM glm-5.4:low replay (today)              | 0.742 / 0.591              | 0.763 / 0.605              |
+| Jev V0 (N=4 top-1)                          | 0.700 / 0.601              | 0.714 / 0.610              |
+| Jev V0 + task-path rule                     | **0.764 / 0.641**          | **0.776 / 0.652**          |
 
 The correction moves both by about the same amount and does not change any ordering. Note the stored-GLM exact number is inflated by the correction's own mechanism (GLM injected `browser`, the agent then used agent-browser): the "GLM caused its own truth" caveat still applies on injection turns, to GLM's benefit, and I did not try to remove it. The segment table below is the honest view: on turns GLM skipped (misses, n=77) and on negatives the comparison is uncontaminated.
 
@@ -50,25 +50,25 @@ The correction moves both by about the same amount and does not change any order
 
 "gate" = the `none` option removed from the Choice and replaced by a companion Noul "would any skill clearly help?"; selection = Choice pick if Noul ≥ t. "paths" = task-path rule add-on. Thresholds tuned on the random set; the stratified set (448) is the out-of-sample check.
 
-| variant | change | F1 | exact | pop-w F1 | pop-w exact | main F1 | bg F1 | p50/p95 ms | tokens/call | $/1k |
-|---|---|---|---|---|---|---|---|---|---|---|
-| GLM stored | — | 0.732 | 0.563 | 0.730 | 0.594 | 0.569 | 0.937 | n/a | n/a | 0 (flat) |
-| GLM glm-5.4:low replay | — | 0.776 | 0.608 | 0.763 | 0.605 | 0.677 | 0.924 | **1586 / 2609** | 1,434 in | 0 (flat) |
-| **V0 baseline** | morning config | 0.726 | 0.610 | 0.714 | 0.610 | 0.702 | 0.762 | 92 / 135 | 4,131 | 0.174 |
-| V1 prompt rules | + harness/paths/short-reply rules | 0.726 | 0.596 | 0.708 | 0.585 | 0.688 | 0.782 | 85 / 138 | 4,430 | 0.186 |
-| V2 catalog v2 | rewritten descriptions, original prompt | 0.731 | 0.622 | 0.716 | 0.617 | 0.670 | 0.817 | 84 / 135 | 3,421 | 0.144 |
-| V3 rules + catalog | both | 0.730 | 0.608 | 0.710 | 0.589 | 0.675 | 0.810 | 85 / 131 | 3,720 | 0.156 |
-| V2 + gate (t=.5) | gate on original prompt | 0.656 | 0.540 | 0.643 | 0.544 | 0.579 | 0.746 | 87 / 136 | 4,179 | 0.176 |
-| V3 + gate (t=.25, best t) | gate on V3 | 0.759 | 0.608 | 0.737 | 0.588 | 0.637 | 0.803 | 84 / 138 | 3,758 | 0.158 |
-| V4 turn-kind field | + harness-computed `turn_kind` in state | 0.749 | 0.610 | 0.729 | 0.596 | 0.552 | 0.801 | 96 / 160 | 3,815 | 0.160 |
-| V5 few-shot | + 10 examples from the disagreements | 0.754 | 0.602 | 0.731 | 0.583 | 0.561 | 0.799 | 95 / 158 | 4,079 | 0.171 |
-| V5 ambiguous-cluster Nouls | top-4 ∩ {reminders, routines, calendar, …} with Noul ≥ 0.8 | 0.755 | 0.583 | 0.732 | 0.561 | 0.603 | 0.869 | 94 / 152 | 5,118 | 0.215 |
-| V6 two-step | turn type Choice, then skill Choice | 0.756 | 0.604 | 0.731 | 0.572 | 0.545 | 0.803 | **158 / 226** | 4,448 | 0.187 |
-| H-N0 | best prompt, no history | 0.697 | 0.571 | 0.687 | 0.582 | 0.447 | 0.805 | 81 / 128 | 3,542 | 0.149 |
-| H-N8 | best prompt, 8 messages | 0.752 | 0.595 | 0.723 | 0.555 | 0.549 | 0.803 | 85 / 133 | 4,086 | 0.172 |
-| **V0 + task-path rule** | **no prompt change, code only** | **0.791** | **0.661** | **0.776** | **0.652** | 0.702 | 0.903 | 92 / 135 | 4,131 | 0.174 |
-| V2 catalog + task-path rule | catalog v2 + code | 0.785 | 0.667 | 0.768 | 0.654 | 0.670 | 0.930 | 84 / 135 | 3,421 | 0.144 |
-| V3 + task-path rule | rules + catalog + code | 0.783 | 0.657 | 0.761 | 0.634 | 0.675 | 0.924 | 85 / 131 | 3,720 | 0.156 |
+| variant                     | change                                                     | F1        | exact     | pop-w F1  | pop-w exact | main F1 | bg F1 | p50/p95 ms      | tokens/call | $/1k     |
+| --------------------------- | ---------------------------------------------------------- | --------- | --------- | --------- | ----------- | ------- | ----- | --------------- | ----------- | -------- |
+| GLM stored                  | —                                                          | 0.732     | 0.563     | 0.730     | 0.594       | 0.569   | 0.937 | n/a             | n/a         | 0 (flat) |
+| GLM glm-5.4:low replay      | —                                                          | 0.776     | 0.608     | 0.763     | 0.605       | 0.677   | 0.924 | **1586 / 2609** | 1,434 in    | 0 (flat) |
+| **V0 baseline**             | morning config                                             | 0.726     | 0.610     | 0.714     | 0.610       | 0.702   | 0.762 | 92 / 135        | 4,131       | 0.174    |
+| V1 prompt rules             | + harness/paths/short-reply rules                          | 0.726     | 0.596     | 0.708     | 0.585       | 0.688   | 0.782 | 85 / 138        | 4,430       | 0.186    |
+| V2 catalog v2               | rewritten descriptions, original prompt                    | 0.731     | 0.622     | 0.716     | 0.617       | 0.670   | 0.817 | 84 / 135        | 3,421       | 0.144    |
+| V3 rules + catalog          | both                                                       | 0.730     | 0.608     | 0.710     | 0.589       | 0.675   | 0.810 | 85 / 131        | 3,720       | 0.156    |
+| V2 + gate (t=.5)            | gate on original prompt                                    | 0.656     | 0.540     | 0.643     | 0.544       | 0.579   | 0.746 | 87 / 136        | 4,179       | 0.176    |
+| V3 + gate (t=.25, best t)   | gate on V3                                                 | 0.759     | 0.608     | 0.737     | 0.588       | 0.637   | 0.803 | 84 / 138        | 3,758       | 0.158    |
+| V4 turn-kind field          | + harness-computed `turn_kind` in state                    | 0.749     | 0.610     | 0.729     | 0.596       | 0.552   | 0.801 | 96 / 160        | 3,815       | 0.160    |
+| V5 few-shot                 | + 10 examples from the disagreements                       | 0.754     | 0.602     | 0.731     | 0.583       | 0.561   | 0.799 | 95 / 158        | 4,079       | 0.171    |
+| V5 ambiguous-cluster Nouls  | top-4 ∩ {reminders, routines, calendar, …} with Noul ≥ 0.8 | 0.755     | 0.583     | 0.732     | 0.561       | 0.603   | 0.869 | 94 / 152        | 5,118       | 0.215    |
+| V6 two-step                 | turn type Choice, then skill Choice                        | 0.756     | 0.604     | 0.731     | 0.572       | 0.545   | 0.803 | **158 / 226**   | 4,448       | 0.187    |
+| H-N0                        | best prompt, no history                                    | 0.697     | 0.571     | 0.687     | 0.582       | 0.447   | 0.805 | 81 / 128        | 3,542       | 0.149    |
+| H-N8                        | best prompt, 8 messages                                    | 0.752     | 0.595     | 0.723     | 0.555       | 0.549   | 0.803 | 85 / 133        | 4,086       | 0.172    |
+| **V0 + task-path rule**     | **no prompt change, code only**                            | **0.791** | **0.661** | **0.776** | **0.652**   | 0.702   | 0.903 | 92 / 135        | 4,131       | 0.174    |
+| V2 catalog + task-path rule | catalog v2 + code                                          | 0.785     | 0.667     | 0.768     | 0.654       | 0.670   | 0.930 | 84 / 135        | 3,421       | 0.144    |
+| V3 + task-path rule         | rules + catalog + code                                     | 0.783     | 0.657     | 0.761     | 0.634       | 0.675   | 0.924 | 85 / 131        | 3,720       | 0.156    |
 
 Out-of-sample (stratified 448, corrected): GLM stored 0.650 / 0.510; V0 0.631 / 0.528; **V0 + paths 0.686 / 0.533**; V2 + paths 0.683 / 0.560; V3 gate + paths 0.642 / 0.500. The rule's ordering holds.
 
@@ -99,7 +99,7 @@ Replayed all 513 random prompts through the exact call path of `SideRunner.class
 
 ## 5. Decision
 
-**Does the best Jev variant reach F1 ≥ 0.740 and exact ≥ 0.554 on corrected labels, with latency below GLM's p50?** Yes: V0 + task-path rule = **0.776 / 0.652 corrected (0.764 / 0.641 old proxy)** at **92 ms** vs 1,586 ms. Against the *current* classifier (glm-5.4:low replay, 0.763 / 0.605) it is **not worse** (F1 CI −0.013…+0.038) and **better on exact sets** (+0.013…+0.072). The plain Jev config without the rule does **not** reach it (0.714 / 0.610).
+**Does the best Jev variant reach F1 ≥ 0.740 and exact ≥ 0.554 on corrected labels, with latency below GLM's p50?** Yes: V0 + task-path rule = **0.776 / 0.652 corrected (0.764 / 0.641 old proxy)** at **92 ms** vs 1,586 ms. Against the _current_ classifier (glm-5.4:low replay, 0.763 / 0.605) it is **not worse** (F1 CI −0.013…+0.038) and **better on exact sets** (+0.013…+0.072). The plain Jev config without the rule does **not** reach it (0.714 / 0.610).
 
 What the prompt cannot fix, and the rule does: scheduled-task prompts (32% of all turns) are written by the harness and name their skills in text; asking a decision model to re-derive that from a path is the wrong tool. What remains after the rule (174 errors, 131 shared with GLM): reminders/routines/calendar multi-label truth (34), task prompts whose second skill is implicit (`rss` → `media-processing`, 39 with GLM also wrong on most), false injections on negatives (13, vs GLM 0 by construction), and ~12 abstentions on short replies. A hybrid "Jev for main-session turns (0.702 vs GLM 0.677), GLM for background turns" would gain nothing over Jev + rule (0.903 vs 0.924 on task prompts) and would keep the 1.6 s latency on a third of turns.
 
