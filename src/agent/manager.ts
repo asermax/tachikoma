@@ -17,6 +17,7 @@ import type { AgentExtensionFactory } from "../extensions/api.ts";
 import type { Logger } from "../log.ts";
 import { localIsoDate } from "../util/dates.ts";
 import type { Workspace } from "../workspace.ts";
+import { ClassifierJobs } from "./classifier-jobs.ts";
 import { disposeSession, disposeSessionQuietly } from "./dispose.ts";
 import { forceLoadSkillsFactory } from "./force-load-skills.ts";
 import { type ModelTier, ModelTiers } from "./models.ts";
@@ -159,6 +160,7 @@ export class AgentManager {
   readonly modelRegistry: ModelRegistry;
   readonly settingsManager: SettingsManager;
   readonly tiers: ModelTiers;
+  readonly classifierJobs: ClassifierJobs;
 
   private readonly workspace: Workspace;
   private readonly sources: AgentSessionSources;
@@ -187,6 +189,7 @@ export class AgentManager {
     this.modelRegistry = modelRegistry;
     this.settingsManager = settingsManager;
     this.tiers = new ModelTiers(config.agent, modelRegistry, settingsManager, log);
+    this.classifierJobs = new ClassifierJobs(config.classification, modelRegistry, this.tiers);
   }
 
   // ModelRuntime.create is async (it composes providers and restores the models cache), so the

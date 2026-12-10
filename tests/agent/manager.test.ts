@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { ClassifierJobs } from "../../src/agent/classifier-jobs.ts";
 import { isolatedLoaderOptions, selectExtensionFactories } from "../../src/agent/manager.ts";
 import type { AgentExtensionFactory } from "../../src/extensions/api.ts";
 
@@ -9,6 +10,8 @@ const h = vi.hoisted(() => {
   const capturedLoaderOptions: Array<Record<string, unknown>> = [];
   const sessionManagerCalls: Array<{ kind: string; args: unknown[] }> = [];
   const tiersInstances: Array<Record<string, ReturnType<typeof import("vitest").vi.fn>>> = [];
+  // Drives the ModelRegistry fakes: each instance's find / findOfType, read by classifierJobs.
+  const registryInstances: Array<Record<string, ReturnType<typeof import("vitest").vi.fn>>> = [];
   // Drives the SessionManager fakes for shadowFork: what getLeafId/createBranchedSession return.
   const shadowState: { leafId: string | null; forkedFile: string | undefined } = {
     leafId: "leaf-1",
@@ -20,6 +23,7 @@ const h = vi.hoisted(() => {
     capturedLoaderOptions,
     sessionManagerCalls,
     tiersInstances,
+    registryInstances,
     shadowState,
     loaderReload: vi.fn(),
     createAgentSessionMock: vi.fn(),
@@ -38,6 +42,7 @@ const {
   capturedLoaderOptions,
   sessionManagerCalls,
   tiersInstances,
+  registryInstances,
   shadowState,
   loaderReload,
   createAgentSessionMock,
@@ -82,8 +87,11 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
     ModelRegistry: class {
       readonly runtime: unknown;
       getApiKeyForProvider = h.getApiKeyMock;
+      find = vi.fn(() => undefined);
+      findOfType = vi.fn(() => undefined);
       constructor(runtime: unknown) {
         this.runtime = runtime;
+        h.registryInstances.push(this as unknown as Record<string, ReturnType<typeof vi.fn>>);
       }
     },
     SettingsManager: {
@@ -138,8 +146,14 @@ const makeWorkspace = () =>
     sessionsDir: "/ws/root/.tachikoma/pi/sessions",
   }) as unknown as import("../../src/workspace.ts").Workspace;
 
-const makeConfig = () =>
-  ({ agent: {}, scheduler: {} }) as unknown as import("../../src/config/schema.ts").Config;
+const makeConfig = (
+  classification: import("../../src/config/schema.ts").Config["classification"] = {},
+) =>
+  ({
+    agent: {},
+    scheduler: {},
+    classification,
+  }) as unknown as import("../../src/config/schema.ts").Config;
 
 const makeLog = () =>
   ({
@@ -179,6 +193,7 @@ beforeEach(() => {
   capturedLoaderOptions.length = 0;
   sessionManagerCalls.length = 0;
   tiersInstances.length = 0;
+  registryInstances.length = 0;
   loaderReload.mockClear();
   modelRuntimeCreate.mockClear();
   getApiKeyMock.mockReset();
@@ -199,6 +214,15 @@ afterEach(() => {
 });
 
 const currentTiers = () => tiersInstances[tiersInstances.length - 1];
+/** The method `name` on the latest fake of `instances`, typed and known to exist. */
+const recorded = (
+  instances: Array<Record<string, ReturnType<typeof vi.fn>>>,
+  name: string,
+): ReturnType<typeof vi.fn> => {
+  const method = instances[instances.length - 1]?.[name];
+  if (method == null) throw new Error(`no fake recorded a ${name} mock`);
+  return method;
+};
 
 describe("isolatedLoaderOptions", () => {
   it("suppresses pi's append, project context files, and skills catalog (AC4)", () => {
@@ -361,6 +385,50 @@ describe("AgentManager.apiKeyFor", () => {
     );
 
     await expect(manager.apiKeyFor("anthropic")).resolves.toBeUndefined();
+  });
+});
+
+describe("AgentManager.classifierJobs", () => {
+  it("owns a job resolver over its registry and tiers", async () => {
+    const model = { provider: "zai", id: "glm-5.4" };
+    const manager = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig(),
+      makeSources(),
+      makeLog(),
+    );
+    recorded(tiersInstances, "resolve").mockReturnValue({
+      model,
+      thinkingLevel: "low",
+      fromPiDefaults: false,
+    });
+
+    // A job with no list resolves its role through the manager's tiers.
+    expect(manager.classifierJobs).toBeInstanceOf(ClassifierJobs);
+    expect(manager.classifierJobs.resolve("skillSelection")).toEqual([
+      { kind: "chat", source: "role", ref: "zai/glm-5.4:low", model, thinkingLevel: "low" },
+    ]);
+    expect(recorded(tiersInstances, "resolve")).toHaveBeenCalledWith("classifier");
+
+    // A written reference is looked up in the manager's registry, classifier type first.
+    const listed = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig({ skillSelection: ["zai/glm-5.4"] }),
+      makeSources(),
+      makeLog(),
+    );
+    recorded(registryInstances, "find").mockReturnValue(model);
+
+    expect(listed.classifierJobs.resolve("skillSelection")).toEqual([
+      { kind: "chat", source: "list", ref: "zai/glm-5.4", model },
+    ]);
+    expect(recorded(registryInstances, "findOfType")).toHaveBeenCalledWith(
+      "classifier",
+      "zai",
+      "glm-5.4",
+    );
+    expect(recorded(registryInstances, "find")).toHaveBeenCalledWith("zai", "glm-5.4");
+    expect(recorded(tiersInstances, "resolve")).not.toHaveBeenCalled();
   });
 });
 
