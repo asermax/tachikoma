@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
@@ -327,6 +329,28 @@ describe("classifyShift", () => {
     expect(prompt).toContain("does NOT follow on from the side task's last turn");
     expect(prompt).toContain("lean toward");
   });
+
+  // A chat entry keeps the prompt the decision has, and three of its blocks are module constants the
+  // classifier shape sends too. One digest per checkpoint state makes any changed line fail here,
+  // where the cases above read single phrases. When a change is meant, print the prompt in a scratch
+  // run and read its new text against the decision that asked for it before replacing these values.
+  const CHAT_PROMPT_DIGESTS: [checkpointActive: boolean, sha256: string][] = [
+    [false, "ff736b9ded3733a711a078a7df10ebd75df8f58b601a0f2b2f7bb64e5a49c616"],
+    [true, "82eabdafaa60a1b1c98e1a4f99f860aa5b818580c62278c3eb66c3f5540b0150"],
+  ];
+
+  it.each(CHAT_PROMPT_DIGESTS)(
+    "keeps the chat prompt byte-identical, a checkpoint being active: %s",
+    async (checkpointActive, sha256) => {
+      const fork = forkReturning('{"decision":"continue"}');
+      const deps = makeDeps({ shadowFork: vi.fn().mockResolvedValue(fork) });
+
+      await classifyShift(deps, { ...input, message: "m", checkpointActive });
+
+      const prompt = fork.ask.mock.calls[0]?.[0] as string;
+      expect(createHash("sha256").update(prompt).digest("hex")).toBe(sha256);
+    },
+  );
 
   // The decision is the `topicShift` classification job: its model list is walked in order, and an
   // entry answers through the chat shape (a shadow fork) or the classifier shape by its type.
