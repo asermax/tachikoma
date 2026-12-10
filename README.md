@@ -32,7 +32,7 @@ On first run a commented config file is generated at `~/.config/tachikoma/config
 
 ## Configuration
 
-TOML at `~/.config/tachikoma/config.toml`. Core sections: `[workspace]`, `[agent]` (optional per-role models as `provider/model-id[:thinkingLevel]` — anything unset defers to pi), `[logging]`, `[channels]`, `[sessions]`, `[scheduler]`. pi-level knobs (default model, thinking budgets, compaction, retry, custom providers, MCP servers) live in pi's own `settings.json`, `models.json`, and `mcp.json` under `{workspace}/.tachikoma/pi/`. Each extension reads its own `[extensions.<name>]` section — see the generated file and the feature specs in `docs/feature-specs/`.
+TOML at `~/.config/tachikoma/config.toml`. Core sections: `[workspace]`, `[agent]` (optional per-role models as `provider/model-id[:thinkingLevel]` — anything unset defers to pi), `[classification]` (an optional ordered fallback list per classification job — skill selection, topic shift, related-branch match — over the same references, chat models or pi's classifier-type models), `[logging]`, `[channels]`, `[sessions]`, `[scheduler]`. pi-level knobs (default model, thinking budgets, compaction, retry, custom providers, MCP servers) live in pi's own `settings.json`, `models.json`, and `mcp.json` under `{workspace}/.tachikoma/pi/`. Each extension reads its own `[extensions.<name>]` section — see the generated file and the feature specs in `docs/feature-specs/`.
 
 ### MCP servers and pi built-in extensions
 

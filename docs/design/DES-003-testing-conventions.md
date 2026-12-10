@@ -21,16 +21,16 @@ Naming: `describe("<function or unit>")` blocks with `it("<behavior in plain pro
 Modules under test take their collaborators as **narrow `Pick<>` seams**, and tests construct plain objects with `vi.fn()`:
 
 ```ts
-// src/extensions/boundary/detector.ts
-export type Classifier = Pick<SideRunner, "classify">;
+// src/extensions/skills/suggest.ts
+export type SkillClassifier = Pick<SideRunner, "runJob" | "classify" | "choose">;
 
-// tests/boundary/detector.test.ts
-const classifierReturning = (value: unknown): Classifier => ({
-  classify: vi.fn().mockResolvedValue(value),
-});
+// tests/skills/suggest.test.ts — a plain object of vi.fn()s, no provider and no network; the job
+// call is the REAL runner walking the entries the case chose (tests/agent/helpers.ts: runnerOver,
+// roleEntry, chatEntry, jevEntry, unusableEntry)
+const classifier = { runJob: runnerOver(fakeLog, [jevEntry]), classify: vi.fn(), choose: vi.fn() };
 ```
 
-The same pattern covers `Completer` (`Pick<SideRunner, "complete">`), `Runner` (`Pick<SideRunner, "run">`), and dependency bags like `SpawnDeps`/`ReconcileDeps`. Loggers are faked structurally: `{ warn: vi.fn(), error: vi.fn() } as unknown as Logger`.
+The same pattern covers `Completer` (`Pick<SideRunner, "complete">`), `Runner` (`Pick<SideRunner, "run">`), and dependency bags like `SpawnDeps`/`ReconcileDeps`. A classification job's seam names the methods its call site uses, and its fake runs the real runner over the entries a case chooses, so the fake shows the order, the `isLast` flag and the all-failed error: `runnerOver` and the entry fixtures live in `tests/agent/helpers.ts`, and the boundary and skills suites import them from there. Loggers are faked structurally: `{ warn: vi.fn(), error: vi.fn() } as unknown as Logger`.
 
 Do not reach for `vi.mock()` module replacement — if a dependency is hard to fake, narrow the seam in the module under test instead.
 
@@ -56,11 +56,13 @@ Where the unit's job _is_ the external system, test against the real thing, sand
 - **processes** (`tests/detached-processes/`): spawn real OS processes and observe exit/output through the repository.
 - **pi sessions** (`tests/agent/session-tree-projection.test.ts`): a real `AgentSession` that reaches no model — an isolated agent dir whose `auth.json` only satisfies the auth preflight, a model from the built-in catalog, and `session.agent.streamFunction` replaced by a recorder that reads the provider-facing context with `getCurrentSystemMessage()` and `getCurrentTools()`. Use it where a unit's job is what pi puts in a request or how it moves a leaf; a fake `sessionManager` shows neither.
 
-Clean up temp dirs in `afterEach` with `rm(dir, { recursive: true, force: true })`.
+- **a call on the wire** (`tests/agent/side-run-offline.test.ts`): where the unit's job is what a request carries — a thinking level, a credential, how many requests one attempt makes — run the real pi-ai code against a stubbed `globalThis.fetch` (`vi.stubGlobal`, undone in `vi.unstubAllGlobals()`) that records each body and answers a canned stream or status, over an offline `ModelRuntime` (`modelsPath: null`, `refreshOnCreate: false`) whose isolated `auth.json` holds only fake keys.
+- **pi's own retries** (`tests/agent/shadow-fork-offline.test.ts`): a real session whose stream stand-in fails every request with a message pi retries (`fetch failed`) shows how many requests a turn makes; where a unit must prove that it writes nothing, the case snapshots its own directories — path, modification time and content — before and after.
+  Clean up temp dirs in `afterEach` with `rm(dir, { recursive: true, force: true })`.
 
 ### 5. No live LLM or network
 
-Tests never call a model or the network. `SideRunner` is always faked through its `Pick<>` seams; Telegram tests fake the Bot API surface; a pi session a test does build (see §4) runs against a recording stream function in an isolated agent dir, so it reaches neither. If a behavior seems to require a live model, the unit is cut wrong — split the prompt-assembly/parsing logic from the call.
+Tests never call a model or the network. `SideRunner` is always faked through its `Pick<>` seams; Telegram tests fake the Bot API surface; a pi session a test does build (see §4) runs against a recording stream function in an isolated agent dir, and a one-shot or a classifier call against a stubbed `fetch`, so neither reaches a model or the network. If a behavior seems to require a live model, the unit is cut wrong — split the prompt-assembly/parsing logic from the call.
 
 ### 6. Async and time
 

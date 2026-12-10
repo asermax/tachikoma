@@ -39,10 +39,11 @@ The core shell is everything that runs before and around conversations: configur
 | R17 | The `[env]` config section (a `string → string` map) is applied to `process.env` at startup, before any runtime service or pi session is constructed, so the variables are visible app-wide and to anything that inherits the process environment (sessions, spawned tools, detached processes); config-defined values overwrite existing same-named variables                                                                                                                                                                                                                                                                 |
 | R18 | Single-instance enforcement: startup acquires the workspace instance lock (`{workspace}/.tachikoma/instance.json`) after `workspace.ensure()` and before any other service is constructed; a live foreign holder fails startup with an error naming the holder's PID, start time, and command line; stale locks (dead pid, pid reuse, unreaped zombie, corrupt content, own pid after a re-exec) are taken over automatically, and the lock is released on every exit path and before a deferred re-exec                                                                                                                       |
 | R19 | The CLI takes no subcommands: zero positionals and the legacy `run` are accepted; any other positional fails with an error naming it plus a usage hint and exit code 1, before the app starts                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| R20 | A `[classification]` section holds one optional ordered list per classification job — `skillSelection`, `topicShift`, `relatedBranch` — of `provider/model-id[:thinkingLevel]` references; a single reference loads as a one-entry list, a table or a nested list for a job key fails with a `ConfigError` naming the field, and the section is documented in the generated default file with commented examples, one of them a single reference. The agent layer reads it ([agent-integration](agent-integration.md)); no job has a product-chosen default                                                                    |
 
 ## Behaviors
 
-### Configuration Loading (R0, R1, R2, R3)
+### Configuration Loading (R0, R1, R2, R3, R20)
 
 `loadConfig` reads the TOML file (smol-toml), creating a commented default first when none exists, then validates with `parseWithSchema`.
 
@@ -50,10 +51,14 @@ The core shell is everything that runs before and around conversations: configur
 
 - Given no config file exists at the resolved path, when the app starts, then the directory is created, the commented default template is written, the parsed config equals the built-in defaults, and the generation is logged
 - Given a config file that only sets `agent.main`, when loaded, then that value applies, other roles stay unset (falling back along the tier chain at resolution time), and every other value falls back to its default (e.g. `channels.default = "repl"`)
-- Given sections are missing entirely, when loaded, then defaults apply: `workspace.path = "~/tachikoma"`, all `agent` roles unset (model selection defers to pi: settings `defaultProvider`/`defaultModel`, else the first credentialed model), `logging.level = "info"`, `logging.pretty = true`, `channels.default = "repl"`, `sessions.resumeWindowSeconds = 86400`, `scheduler.timezone` unset, `env = {}`, `extensions = {}`
+- Given sections are missing entirely, when loaded, then defaults apply: `workspace.path = "~/tachikoma"`, all `agent` roles unset (model selection defers to pi: settings `defaultProvider`/`defaultModel`, else the first credentialed model), `logging.level = "info"`, `logging.pretty = true`, `channels.default = "repl"`, `sessions.resumeWindowSeconds = 86400`, `scheduler.timezone` unset, `env = {}`, `classification = {}`, `extensions = {}`
 - Given a value of the wrong type (e.g. `resumeWindowSeconds = "soon"`), when loaded, then a `ConfigError` is thrown listing each offending path with its validation message
 - Given `XDG_CONFIG_HOME` is set, when the default path resolves, then it is `$XDG_CONFIG_HOME/tachikoma/config.toml`; otherwise `~/.config/tachikoma/config.toml`
 - Given an extension declaring a `configSchema`, when the host builds its context, then `app.extensionConfig` is the `[extensions.<name>]` section parsed against that schema with defaults applied (errors labeled `extensions.<name>`); without a schema, the raw section (or `{}` when absent) passes through
+- Given a `[classification]` section with a list for one or more jobs, when config loads, then each list keeps the order written and the other jobs are unaffected; an empty list stays empty
+- Given a job key set to a single model reference, when config loads, then the job's list is that one entry
+- Given a job key set to a table or a nested list, when config loads, then validation fails with a `ConfigError` naming the field
+- Given a fresh install, when the default config is generated, then it documents `[classification]` and its three keys with commented examples, one of them a single reference
 
 ### Logging (R4)
 
