@@ -414,6 +414,40 @@ describe("classifyShift", () => {
       expect(fakeLogMocks.error).not.toHaveBeenCalled();
     });
 
+    it("a reply that names no decision fails the entry and the next one handles the call", async () => {
+      const first = chatEntry("zai/glm-5.4");
+      const last = chatEntry("zai/glm-5.4:low");
+      // The first entry's reply is JSON, but names a decision the job does not know.
+      const refusing = forkReturning('{"decision":"teleport","reason":"???"}');
+      const answering = forkReturning('{"decision":"shift","reason":"new topic"}');
+      const shadowFork = vi.fn().mockResolvedValueOnce(refusing).mockResolvedValueOnce(answering);
+      const deps = makeDeps({
+        shadowFork,
+        side: { runJob: runnerOver([first, last]), choose: vi.fn() },
+      });
+
+      await expect(classifyShift(deps, input)).resolves.toBe("shift");
+
+      // One turn per entry, and both forks are gone.
+      expect(refusing.ask).toHaveBeenCalledOnce();
+      expect(answering.ask).toHaveBeenCalledOnce();
+      expect(refusing.dispose).toHaveBeenCalledOnce();
+      expect(answering.dispose).toHaveBeenCalledOnce();
+
+      // The reply is the first entry's failure, named on the runner's one warn line. A hand-over is
+      // not a failure of the decision: no error line.
+      const [bindings, line] = callAt<Line>(fakeLogMocks.warn);
+      expect(fakeLogMocks.warn).toHaveBeenCalledOnce();
+      expect(line).toBe("classification job used a later entry");
+      expect(bindings).toMatchObject({
+        job: "topicShift",
+        attempts: 2,
+        handledBy: "zai/glm-5.4:low",
+        failed: [{ ref: "zai/glm-5.4", reason: "no recognized decision" }],
+      });
+      expect(fakeLogMocks.error).not.toHaveBeenCalled();
+    });
+
     it("garbage output is a failed attempt, not a silent continue", async () => {
       const fork = forkReturning("not json at all");
       const deps = makeDeps({ shadowFork: vi.fn().mockResolvedValue(fork) });

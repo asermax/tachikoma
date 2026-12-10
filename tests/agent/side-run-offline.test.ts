@@ -156,8 +156,12 @@ describe("SideRunner.choose on the wire", () => {
   const JEV = { provider: "typesafe", id: "jev-latest" } as const;
   /** Where pi's adapter posts a classification. */
   const ENDPOINT = "https://api.typesafe.ai/v1/systemone";
-  /** The only credential: stored in the runtime's own file, never passed by Tachikoma. */
+  /** A credential pi keeps in the runtime's own file, never passed by Tachikoma. */
   const KEY = "test-typesafe-key";
+  /** A credential from the other source pi reads: the provider's environment variable. */
+  const ENV_KEY = "test-typesafe-env-key";
+  /** How pi names that variable (`envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"])`, pi-ai 1.8.0). */
+  const KEY_VARIABLE = "TYPESAFE_API_KEY";
 
   /** The request a job's classifier entry would build, as `side-run.test.ts` does. */
   const REQUEST: ChoiceRequest = {
@@ -262,6 +266,7 @@ describe("SideRunner.choose on the wire", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   /** Run one choice question on the entry; `choose` reaches the manager for nothing but the registry. */
@@ -301,6 +306,32 @@ describe("SideRunner.choose on the wire", () => {
     // runner passed no key, and nothing of the kind is in Tachikoma's config.
     expect(sent).toHaveLength(1);
     expect(sent[0]?.authorization).toBe(`Bearer ${KEY}`);
+  });
+
+  it("the provider's environment variable is sent as the bearer token", async () => {
+    // The other place a credential comes from: the provider's own variable in the environment,
+    // which is where Tachikoma's `[env]` section puts one at startup. A stored key wins over it, so
+    // the runtime has no credential file, as a fresh install has none.
+    vi.stubEnv(KEY_VARIABLE, ENV_KEY);
+    const bareDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-env-"));
+    try {
+      const bare = new ModelRegistry(
+        await ModelRuntime.create({
+          authPath: join(bareDir, "auth.json"),
+          modelsPath: null,
+          refreshOnCreate: false,
+        }),
+      );
+
+      await choose({ isLast: false }, bare);
+    } finally {
+      await rm(bareDir, { recursive: true, force: true });
+    }
+
+    // pi read the variable when the request was made: the side runner passed no key, and nothing
+    // of the kind is in Tachikoma's config.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.authorization).toBe(`Bearer ${ENV_KEY}`);
   });
 
   it("a 401 is one request and an error result, not a rejection", async () => {

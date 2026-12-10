@@ -674,6 +674,48 @@ describe("boundary middleware", () => {
     expect(next).toHaveBeenCalledTimes(1);
   });
 
+  // The fail-open result of a match that fails on every entry is no pointer at all, and the
+  // message is never held back for it.
+  it("a match that fails on every entry injects no pointer, and the message goes on", async () => {
+    const { middleware, classify, choose, runJob, setJobEntries } = setup();
+    // A classifier entry with no credential, then the classifier role's chat entry answering with
+    // something that is not JSON: each entry fails in its own way.
+    setJobEntries("relatedBranch", [jevEntry, roleEntry]);
+    choose.mockRejectedValue(new Error("Provider is not configured: typesafe"));
+    const unparseable = new SyntaxError(
+      "Unexpected token 'S', \"no branch here\" is not valid JSON",
+    );
+    classify.mockRejectedValue(unparseable);
+    const trunk = earlierBranchTrunk();
+    const next = vi.fn();
+    const message = textMessage("test", "start over");
+    message.metadata.forceNew = true;
+
+    await middleware(message, context(trunk), next);
+
+    // Each entry was asked once, and nothing is injected for the match.
+    expect(runJob).toHaveBeenCalledWith("relatedBranch", expect.any(Object));
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(classify).toHaveBeenCalledTimes(1);
+    expect(trunk.session.sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+
+    // The fail-open line is the matcher's own, at error: it names every failed entry with its
+    // reference and reason. The runner writes no line when every entry fails.
+    const [bindings, line] = fakeLog.error.mock.calls[0] as [Record<string, unknown>, string];
+    expect(fakeLog.error).toHaveBeenCalledTimes(1);
+    expect(line).toBe("related-branch match failed — injecting no pointer");
+    expect(bindings.failed).toEqual([
+      {
+        ref: "typesafe/jev-latest",
+        reason: "provider error: Provider is not configured: typesafe",
+      },
+      { ref: "zai/glm-5.4:low", reason: `unparseable reply: ${unparseable.message}` },
+    ]);
+
+    // The message is never blocked: it goes on as the new topic's first turn.
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
   it("records a /rollback target on an auto-shift but not on /new", async () => {
     // Auto-shift: the decision header (a /rollback target) is attached.
     const auto = setup();

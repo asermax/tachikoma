@@ -1207,4 +1207,125 @@ describe("SideRunner.runJob", () => {
       "classification job used a later entry",
     );
   });
+
+  // The chat shape of two jobs is `classify`, and a reply it cannot use fails the entry: the runner
+  // then hands the call to the next entry, whatever the reply's failure was. The first entry is not
+  // the last, so it gets one attempt and no reminder retry.
+  it.each([
+    { reply: "an empty reply", text: "  \n", reason: "empty reply" },
+    {
+      reply: "an unparseable reply",
+      text: "not json at all",
+      reason: expect.stringMatching(/^unparseable reply: /),
+    },
+    {
+      reply: "a reply that fails the schema",
+      text: "{}",
+      reason:
+        "schema mismatch: Invalid classification output: /: must have required properties label",
+    },
+  ])("$reply fails the entry and the next one handles the call", async ({ text, reason }) => {
+    const first = chatEntry(glm, "low");
+    const second = chatEntry(claude);
+    const { manager } = makeManager({ classifierJobs: { resolve: () => [first, second] } });
+    const log = makeLogger();
+    const runner = new SideRunner(manager, log);
+    const schema = Type.Object({ label: Type.String() });
+    completeSimpleMock
+      .mockResolvedValueOnce(assistantMessage(text))
+      .mockResolvedValueOnce(assistantMessage('{"label":"second"}'));
+
+    const result = await runner.runJob("skillSelection", {
+      chat: (entry, context) =>
+        runner.classify({ system: "s", user: "u", schema, entry, retry: context.isLast }),
+      classifier: () => {
+        throw new Error("a chat entry runs no classifier call");
+      },
+    });
+
+    expect(result).toEqual({ label: "second" });
+    // One request per entry: the first entry's one attempt, then the second entry's call.
+    expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+    expect(completeCall()[0]).toEqual(glm);
+    expect(completeCall(1)[0]).toEqual(claude);
+
+    // The reply's failure, in the log's vocabulary, on the runner's one warn line.
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        job: "skillSelection",
+        failed: [{ ref: "zai/glm-5.4:low", reason }],
+        handledBy: "anthropic/claude-opus-4-5",
+        attempts: 2,
+        durationMs: expect.any(Number),
+      },
+      "classification job used a later entry",
+    );
+  });
+
+  // A classifier entry's call fails inside pi, which never rejects: `choose` reads the failure off
+  // the result and throws, and the runner hands the call to the chat entry behind it. That entry
+  // then makes the call a chat entry has always made.
+  it.each([
+    {
+      outcome: "ends in an error stop reason",
+      result: () =>
+        classifyResult({
+          answers: {},
+          stopReason: "error",
+          errorMessage: "System One API error (500): upstream exploded",
+        }),
+      reason: "provider error: System One API error (500): upstream exploded",
+    },
+    {
+      outcome: "returns no answer",
+      result: () => classifyResult({ answers: {} }),
+      reason: 'provider error: no answer to the question "decision"',
+    },
+  ])(
+    "a classifier call that $outcome fails the entry and the chat entry behind it handles the call",
+    async ({ result, reason }) => {
+      const { manager, classify } = makeManager({
+        classifierJobs: { resolve: () => [jevEntry, chatEntry(glm, "low")] },
+      });
+      const log = makeLogger();
+      const runner = new SideRunner(manager, log);
+      const schema = Type.Object({ label: Type.String() });
+      classify.mockResolvedValueOnce(result());
+      completeSimpleMock.mockResolvedValueOnce(assistantMessage('{"label":"chat"}'));
+
+      const handled = await runner.runJob("skillSelection", {
+        chat: async (entry, context) => {
+          await runner.classify({ system: "s", user: "u", schema, entry, retry: context.isLast });
+          return "chat";
+        },
+        classifier: async (entry, context) => {
+          await runner.choose(entry, CHOICE_REQUEST, context);
+          return "classifier";
+        },
+      });
+
+      expect(handled).toBe("chat");
+      // The classifier entry made its one request, under the cap `choose` sets for an entry that is
+      // not the last; the chat entry then made the chat call, once.
+      expect(classify).toHaveBeenCalledOnce();
+      expect(classifyCall(classify)[0]).toEqual(jevEntry.model);
+      expect(classifyCall(classify)[2]).toEqual({ maxRetries: 0 });
+      expect(completeSimpleMock).toHaveBeenCalledOnce();
+      expect(completeCall()[0]).toEqual(glm);
+
+      // The failure, in the log's vocabulary, on the runner's one warn line.
+      expect(log.warn).toHaveBeenCalledOnce();
+      expect(log.warn).toHaveBeenCalledWith(
+        {
+          job: "skillSelection",
+          failed: [{ ref: "typesafe/jev-latest", reason }],
+          handledBy: "zai/glm-5.4:low",
+          attempts: 2,
+          durationMs: expect.any(Number),
+        },
+        "classification job used a later entry",
+      );
+    },
+  );
 });
