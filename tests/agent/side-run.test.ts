@@ -1,9 +1,28 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type {
+  AssistantMessage,
+  ClassifierChoiceAnswer,
+  ClassifierContext,
+  ClassifierOptions,
+  ClassifierResult,
+} from "@earendil-works/pi-ai";
+import type { AgentSession, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  type ChatJobEntry,
+  type ClassifierJobEntry,
+  ClassifierJobs,
+  JobReplyError,
+  type JobShapes,
+} from "../../src/agent/classifier-jobs.ts";
 import type { AgentManager } from "../../src/agent/manager.ts";
-import { extractJson, lastAssistantText, SideRunner } from "../../src/agent/side-run.ts";
+import type { ModelTiers } from "../../src/agent/models.ts";
+import {
+  type ChoiceRequest,
+  extractJson,
+  lastAssistantText,
+  SideRunner,
+} from "../../src/agent/side-run.ts";
 import { ConfigError } from "../../src/config/parse.ts";
 import type { ThinkingLevel } from "../../src/config/schema.ts";
 import type { Logger } from "../../src/log.ts";
@@ -38,12 +57,35 @@ const makeLogger = (): Logger => {
 /** The provider options of the n-th call the mocked `completeSimple` received. */
 const providerOptions = (call = 0): unknown => completeSimpleMock.mock.calls[call]?.[2];
 
+/** A completion's context, as far as the cases read it: the messages it was given. */
+interface CompletionContext {
+  messages: { content: { text: string }[] }[];
+}
+
+/** The n-th call the mocked `completeSimple` received: its model, context and options. */
+const completeCall = (call = 0): [unknown, CompletionContext, unknown] => {
+  const args = completeSimpleMock.mock.calls[call];
+  if (args == null) throw new Error(`completeSimple was not called a ${call + 1}th time`);
+  return args as [unknown, CompletionContext, unknown];
+};
+
+/** The text of the only user message in the n-th call. */
+const userTextOf = (call = 0): string => {
+  const text = completeCall(call)[1].messages[0]?.content[0]?.text;
+  if (text == null) throw new Error(`completion call ${call} carries no user text`);
+  return text;
+};
+
 interface ManagerStub {
   manager: AgentManager;
   resolve: ReturnType<typeof vi.fn>;
   apiKeyFor: ReturnType<typeof vi.fn>;
   open: ReturnType<typeof vi.fn>;
   getDefaultThinkingLevel: ReturnType<typeof vi.fn>;
+  /** pi's `ModelRegistry.classify`, as `choose` reaches it through the manager. */
+  classify: ReturnType<typeof vi.fn>;
+  /** The manager's job resolver, as `runJob` reaches it. */
+  jobResolver: Pick<ClassifierJobs, "resolve">;
 }
 
 const makeManager = (
@@ -57,6 +99,8 @@ const makeManager = (
     /** pi's default thinking level; omitted when the settings hold none. */
     defaultThinkingLevel?: ThinkingLevel;
     open?: ReturnType<typeof vi.fn>;
+    /** A job resolver of the case's own, a real `ClassifierJobs` included; else a stub. */
+    classifierJobs?: Pick<ClassifierJobs, "resolve">;
   } = {},
 ): ManagerStub => {
   const resolve = vi.fn(
@@ -73,14 +117,30 @@ const makeManager = (
 
   const getDefaultThinkingLevel = vi.fn(() => overrides.defaultThinkingLevel);
 
+  const classify = vi.fn();
+
+  const jobResolver = overrides.classifierJobs ?? { resolve: vi.fn() };
+
   const manager = {
     tiers: { resolve },
     apiKeyFor,
     open,
     settingsManager: { getDefaultThinkingLevel },
+    modelRegistry: { classify },
+    classifierJobs: jobResolver,
   } as unknown as AgentManager;
 
-  return { manager, resolve, apiKeyFor, open, getDefaultThinkingLevel };
+  return { manager, resolve, apiKeyFor, open, getDefaultThinkingLevel, classify, jobResolver };
+};
+
+/** The error `promise` rejects with; the case fails when it resolves instead. */
+const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected the call to reject");
 };
 
 const GRANT_SESSION_TOOLS = [
@@ -90,6 +150,70 @@ const GRANT_SESSION_TOOLS = [
   { name: "ls" },
   { name: "web_search" },
 ];
+
+// --- Fixtures of the job primitives: entries as `ClassifierJobs` resolves them ---
+
+const glm = { provider: "zai", id: "glm-5.4" };
+const claude = { provider: "anthropic", id: "claude-opus-4-5" };
+
+/** A classification job's chat entry: a model from pi's catalog, with the level its reference wrote. */
+const chatEntry = (
+  model: { provider: string; id: string },
+  thinkingLevel?: ThinkingLevel,
+): ChatJobEntry => ({
+  kind: "chat",
+  source: "list",
+  ref: `${model.provider}/${model.id}${thinkingLevel != null ? `:${thinkingLevel}` : ""}`,
+  model: model as unknown as ChatJobEntry["model"],
+  ...(thinkingLevel != null ? { thinkingLevel } : {}),
+});
+
+/** A classification job's classifier-type entry. */
+const jevEntry: ClassifierJobEntry = {
+  kind: "classifier",
+  source: "list",
+  ref: "typesafe/jev-latest",
+  model: {
+    provider: "typesafe",
+    id: "jev-latest",
+    type: "classifier",
+  } as unknown as ClassifierJobEntry["model"],
+};
+
+const CHOICE_ANSWER: ClassifierChoiceAnswer = {
+  type: "choice",
+  choice: "research",
+  probabilities: { none: 0.12, research: 0.88 },
+  confidence: 0.88,
+};
+
+/** A `registry.classify` result: the choice answer, unless `overrides` say otherwise. */
+const classifyResult = (overrides: Partial<ClassifierResult> = {}): ClassifierResult => ({
+  api: "typesafe-system-one",
+  provider: "typesafe",
+  model: "jev-latest",
+  answers: { decision: CHOICE_ANSWER },
+  stopReason: "stop",
+  timestamp: 0,
+  ...overrides,
+});
+
+const CHOICE_REQUEST: ChoiceRequest = {
+  state: { conversation: "[User]: anything planned?", latest_user_message: "Book a flight" },
+  question: {
+    instructions: "Decide which skill is worth loading for the latest message.",
+    criteria: { none: "No skill is clearly relevant", travel: "Books flights and stays" },
+  },
+};
+
+/** What the n-th call reached pi's `classify` as: the model, the context and the options. */
+type ClassifyCall = [ClassifierJobEntry["model"], ClassifierContext, ClassifierOptions];
+
+const classifyCall = (classify: ReturnType<typeof vi.fn>, call = 0): ClassifyCall => {
+  const args = classify.mock.calls[call];
+  if (args == null) throw new Error(`pi's classify was not called a ${call + 1}th time`);
+  return args as ClassifyCall;
+};
 
 /** A fake in-memory session exposing the source-agnostic primitives the grant path leans on. */
 const makeGrantSession = (messages: AssistantMessage[] = []) => {
@@ -659,6 +783,150 @@ describe("SideRunner.classify", () => {
     });
   });
 
+  // A job's chat entry runs this call on its own model. `retry` is the job runner's switch: an
+  // entry that is not the last makes one attempt, because the next entry is its retry.
+  it("makes one request for an entry that is not the last", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("not json at all"));
+
+    const { manager } = makeManager();
+    const runner = new SideRunner(manager, makeLogger());
+
+    const rejection = runner.classify({
+      system: "s",
+      user: "u",
+      schema,
+      entry: chatEntry(glm),
+      retry: false,
+    });
+
+    await expect(rejection).rejects.toBeInstanceOf(SyntaxError);
+    // One request, carrying neither a second attempt nor the reminder one would add.
+    expect(completeSimpleMock).toHaveBeenCalledOnce();
+    expect(userTextOf()).toBe("u");
+  });
+
+  it("retries once for the last entry, as today", async () => {
+    completeSimpleMock
+      .mockResolvedValueOnce(assistantMessage("not json at all"))
+      .mockResolvedValueOnce(assistantMessage('{"label":"last"}'));
+
+    const { manager } = makeManager();
+    const runner = new SideRunner(manager, makeLogger());
+
+    expect(
+      await runner.classify({ system: "s", user: "u", schema, entry: chatEntry(glm), retry: true }),
+    ).toEqual({ label: "last" });
+    expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+    expect(userTextOf(1)).toContain("output ONLY the JSON object");
+
+    // A caller that names no entry and no switch keeps the same call.
+    completeSimpleMock
+      .mockResolvedValueOnce(assistantMessage("not json at all"))
+      .mockResolvedValueOnce(assistantMessage('{"label":"default"}'));
+
+    expect(await runner.classify({ system: "s", user: "u", schema })).toEqual({ label: "default" });
+    expect(completeSimpleMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("reports a blank reply as an empty reply", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("  \n"));
+
+    const log = makeLogger();
+    const { manager } = makeManager();
+    const runner = new SideRunner(manager, log);
+
+    const rejection = runner.classify({ system: "s", user: "u", schema });
+
+    const error = await rejectionOf(rejection);
+    expect(error).toBeInstanceOf(JobReplyError);
+    expect(error).toMatchObject({ reason: "empty reply", message: "empty reply" });
+    // A blank reply is a failure like any other: still retried by default.
+    expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+    expect(log.debug).toHaveBeenCalledWith(
+      { err: expect.any(JobReplyError) },
+      "classification parse failed — retrying once",
+    );
+    expect(log.warn).toHaveBeenCalledOnce();
+  });
+
+  it("runs on the entry's model without resolving a tier", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage('{"label":"a"}'));
+
+    // The tier would answer with another model, and pi's default is another level.
+    const { manager, resolve, apiKeyFor } = makeManager({
+      resolve: { model: claude, fromPiDefaults: false },
+      apiKey: "secret-key",
+      defaultThinkingLevel: "high",
+    });
+    const runner = new SideRunner(manager, makeLogger());
+
+    await runner.classify({ system: "s", user: "u", schema, entry: chatEntry(glm, "low") });
+
+    const [model, , options] = completeCall();
+    expect(model).toEqual(glm);
+    // The entry's own level wins over pi's default, as a tier's suffix does.
+    expect(options).toEqual({
+      apiKey: "secret-key",
+      maxTokens: 256,
+      temperature: 0,
+      reasoning: "low",
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(apiKeyFor).toHaveBeenCalledWith("zai");
+  });
+
+  it("names the model on its lines, and a tier only when the call came through one", async () => {
+    completeSimpleMock.mockResolvedValue(assistantMessage("ok"));
+    const log = makeLogger();
+    const runner = new SideRunner(makeManager().manager, log);
+
+    await runner.complete({ user: "u", entry: chatEntry(glm, "low") });
+
+    // Through an entry there is no tier to name: every line carries the model alone.
+    expect(log.debug).toHaveBeenCalledTimes(2);
+    expect(log.debug).toHaveBeenNthCalledWith(
+      1,
+      { model: "zai/glm-5.4" },
+      "side completion starting",
+    );
+    expect(log.debug).toHaveBeenNthCalledWith(
+      2,
+      { model: "zai/glm-5.4", durationMs: expect.any(Number) },
+      "side completion finished",
+    );
+
+    completeSimpleMock.mockResolvedValue(
+      assistantMessage("", { stopReason: "error", errorMessage: "boom" }),
+    );
+    const failedLog = makeLogger();
+    await rejectionOf(
+      new SideRunner(makeManager().manager, failedLog).complete({
+        user: "u",
+        entry: chatEntry(glm),
+      }),
+    );
+    expect(failedLog.warn).toHaveBeenCalledWith(
+      { model: "zai/glm-5.4", stopReason: "error", errorMessage: "boom" },
+      "side completion failed",
+    );
+
+    // A classification through an entry leaves the tier out of its own line as well.
+    completeSimpleMock.mockResolvedValue(assistantMessage("not json"));
+    const classifyLog = makeLogger();
+    await rejectionOf(
+      new SideRunner(makeManager().manager, classifyLog).classify({
+        system: "s",
+        user: "u",
+        schema,
+        entry: chatEntry(glm),
+      }),
+    );
+    expect(classifyLog.warn).toHaveBeenCalledWith(
+      { err: expect.any(String) },
+      "classification failed after retry",
+    );
+  });
+
   it("forwards an abort signal and skips the retry once already aborted", async () => {
     completeSimpleMock.mockResolvedValue(assistantMessage("not json"));
 
@@ -702,5 +970,241 @@ describe("extractJson", () => {
 
   it("returns trimmed text when there is no object at all", () => {
     expect(extractJson("  no json here  ")).toBe("no json here");
+  });
+});
+
+describe("SideRunner.choose", () => {
+  const build = () => {
+    const { manager, classify } = makeManager();
+    const log = makeLogger();
+    return { runner: new SideRunner(manager, log), classify, log };
+  };
+
+  it("passes maxRetries 0 unless the entry is last", async () => {
+    const { runner, classify } = build();
+    classify.mockResolvedValue(classifyResult());
+
+    await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: false });
+    await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: true });
+
+    // An entry that is not the last makes one request; pi-ai's default is up to three.
+    expect(classifyCall(classify, 0)[2]).toEqual({ maxRetries: 0 });
+    expect(classifyCall(classify, 1)[2]).toEqual({});
+  });
+
+  it("passes the signal", async () => {
+    const { runner, classify } = build();
+    classify.mockResolvedValue(classifyResult());
+    const controller = new AbortController();
+
+    await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: false, signal: controller.signal });
+    await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: true, signal: controller.signal });
+    await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: true });
+
+    expect(classifyCall(classify, 0)[2]).toEqual({ maxRetries: 0, signal: controller.signal });
+    expect(classifyCall(classify, 1)[2]).toEqual({ signal: controller.signal });
+    // A call with no signal passes none.
+    expect(classifyCall(classify, 2)[2]).toEqual({});
+  });
+
+  it("returns the chosen key with its probabilities", async () => {
+    const { runner, classify } = build();
+    classify.mockResolvedValue(classifyResult());
+
+    const answer = await runner.choose(jevEntry, CHOICE_REQUEST, { isLast: false });
+
+    expect(answer).toEqual({
+      choice: "research",
+      probabilities: { none: 0.12, research: 0.88 },
+      confidence: 0.88,
+    });
+    // The entry's model, the request's state, and one choice question keyed "decision".
+    const [model, context, options] = classifyCall(classify);
+    expect(model).toBe(jevEntry.model);
+    expect(context).toEqual({
+      state: CHOICE_REQUEST.state,
+      questions: { decision: { type: "choice", ...CHOICE_REQUEST.question } },
+    });
+    expect(options).toEqual({ maxRetries: 0 });
+  });
+
+  it("throws on an error stop reason with the provider's message", async () => {
+    const providerMessage = 'System One API error (401): {"error":"unauthorized"}';
+    const { runner, classify, log } = build();
+    classify.mockResolvedValue(
+      classifyResult({ answers: {}, stopReason: "error", errorMessage: providerMessage }),
+    );
+
+    const error = await rejectionOf(runner.choose(jevEntry, CHOICE_REQUEST, { isLast: false }));
+
+    // pi's message as pi words it: the runner's log line adds the vocabulary around it.
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ message: providerMessage });
+    // A failed call is one debug line: the runner owns the warn line of a hand-over.
+    expect(log.debug).toHaveBeenCalledOnce();
+    expect(log.debug).toHaveBeenCalledWith(
+      { model: "typesafe/jev-latest", stopReason: "error", errorMessage: providerMessage },
+      "classifier call failed",
+    );
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("throws when the answer is missing", async () => {
+    const { runner, classify, log } = build();
+    classify.mockResolvedValue(classifyResult({ answers: {} }));
+
+    const error = await rejectionOf(runner.choose(jevEntry, CHOICE_REQUEST, { isLast: true }));
+
+    const missing = 'no answer to the question "decision"';
+    expect(error).toMatchObject({ message: missing });
+    expect(log.debug).toHaveBeenCalledWith(
+      { model: "typesafe/jev-latest", stopReason: "stop", errorMessage: missing },
+      "classifier call failed",
+    );
+    expect(log.warn).not.toHaveBeenCalled();
+
+    // An answer of another type is no answer to a choice question.
+    const scored = classifyResult({
+      answers: { decision: { type: "score", score: 1, confidence: 1 } },
+    });
+    classify.mockResolvedValue(scored);
+
+    expect(
+      await rejectionOf(runner.choose(jevEntry, CHOICE_REQUEST, { isLast: true })),
+    ).toMatchObject({
+      message: missing,
+    });
+  });
+});
+
+describe("SideRunner.runJob", () => {
+  beforeEach(() => {
+    completeSimpleMock.mockReset();
+  });
+
+  it("resolves the job and runs its entries with the runner's log", async () => {
+    const first = chatEntry(glm, "low");
+    const second = chatEntry(claude);
+    const resolve = vi.fn<ClassifierJobs["resolve"]>(() => [first, second]);
+    const { manager } = makeManager({ classifierJobs: { resolve } });
+    const log = makeLogger();
+    const runner = new SideRunner(manager, log);
+    const shapes = {
+      chat: vi
+        .fn<JobShapes<string>["chat"]>()
+        .mockRejectedValueOnce(new Error("side completion failed: 503"))
+        .mockResolvedValueOnce("shift"),
+      classifier: vi.fn<JobShapes<string>["classifier"]>(),
+    };
+
+    const result = await runner.runJob("topicShift", shapes);
+
+    expect(result).toBe("shift");
+    // The list is resolved for this job, at the call.
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledWith("topicShift");
+    expect(shapes.chat.mock.calls.map(([entry]) => entry.ref)).toEqual([
+      "zai/glm-5.4:low",
+      "anthropic/claude-opus-4-5",
+    ]);
+    // The hand-over is the runner's one warn line, on this side runner's own logger.
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        job: "topicShift",
+        failed: [{ ref: "zai/glm-5.4:low", reason: "provider error: side completion failed: 503" }],
+        handledBy: "anthropic/claude-opus-4-5",
+        attempts: 2,
+        durationMs: expect.any(Number),
+      },
+      "classification job used a later entry",
+    );
+  });
+
+  it("hands a signal to every attempt of the call", async () => {
+    const entries = [chatEntry(glm), chatEntry(claude)];
+    const { manager } = makeManager({ classifierJobs: { resolve: () => entries } });
+    const runner = new SideRunner(manager, makeLogger());
+    // The first entry fails on the first call, so that call runs both attempts.
+    const shapes = {
+      chat: vi
+        .fn<JobShapes<string>["chat"]>()
+        .mockRejectedValueOnce(new Error("down"))
+        .mockResolvedValue("shift"),
+      classifier: vi.fn<JobShapes<string>["classifier"]>(),
+    };
+    const controller = new AbortController();
+
+    await runner.runJob("topicShift", shapes, { signal: controller.signal });
+    await runner.runJob("topicShift", shapes);
+
+    expect(shapes.chat.mock.calls.map(([, context]) => context)).toEqual([
+      { isLast: false, signal: controller.signal },
+      { isLast: true, signal: controller.signal },
+      // A call with no signal gives its shapes none.
+      { isLast: false, signal: undefined },
+    ]);
+  });
+
+  it("an unusable first entry makes no call and the warn names the suffix", async () => {
+    // The real resolver over a registry that knows both models: the first reference names a
+    // classifier-type model with a thinking level, which no call can use.
+    const registry = {
+      find: vi.fn((provider: string, id: string) =>
+        id === "glm-5.4" ? { provider, id } : undefined,
+      ),
+      findOfType: vi.fn((type: string, provider: string, id: string) =>
+        type === "classifier" && id === "jev-latest"
+          ? { provider, id, type: "classifier" }
+          : undefined,
+      ),
+    };
+    const jobs = new ClassifierJobs(
+      { skillSelection: ["typesafe/jev-latest:low", "zai/glm-5.4:low"] },
+      registry as unknown as Pick<ModelRegistry, "find" | "findOfType">,
+      {
+        resolve: () => {
+          throw new Error("a written list never asks the tiers");
+        },
+      } as unknown as Pick<ModelTiers, "resolve">,
+    );
+    completeSimpleMock.mockResolvedValue(assistantMessage('{"skills":[]}'));
+    const log = makeLogger();
+    const { manager, resolve } = makeManager({ classifierJobs: jobs });
+    const runner = new SideRunner(manager, log);
+    const schema = Type.Object({ skills: Type.Array(Type.String()) });
+
+    const result = await runner.runJob("skillSelection", {
+      chat: (entry, context) =>
+        runner.classify({ system: "s", user: "u", schema, entry, retry: context.isLast }),
+      classifier: () => {
+        throw new Error("an unusable entry runs no call");
+      },
+    });
+
+    expect(result).toEqual({ skills: [] });
+    // One completion, on the second entry: the only one a call can run.
+    expect(completeSimpleMock).toHaveBeenCalledOnce();
+    const [model, , options] = completeCall();
+    expect(model).toEqual(glm);
+    expect(options).toEqual({ maxTokens: 256, temperature: 0, reasoning: "low" });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        job: "skillSelection",
+        failed: [
+          {
+            ref: "typesafe/jev-latest:low",
+            reason:
+              'unusable entry: classifier-type model "typesafe/jev-latest" takes no thinking level — remove the ":low" suffix',
+          },
+        ],
+        handledBy: "zai/glm-5.4:low",
+        attempts: 2,
+        durationMs: expect.any(Number),
+      },
+      "classification job used a later entry",
+    );
   });
 });

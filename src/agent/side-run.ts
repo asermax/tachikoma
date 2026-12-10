@@ -1,10 +1,28 @@
-import type { AssistantMessage, Message, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type {
+  Api,
+  AssistantMessage,
+  ClassifierContext,
+  ClassifierOptions,
+  Message,
+  Model,
+  SimpleStreamOptions,
+} from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
 
 import { parseWithSchema } from "../config/parse.ts";
+import type { ThinkingLevel } from "../config/schema.ts";
 import type { Logger } from "../log.ts";
+import {
+  type ChatJobEntry,
+  type ClassificationJob,
+  type ClassifierJobEntry,
+  type JobAttemptContext,
+  JobReplyError,
+  type JobShapes,
+  runClassificationJob,
+} from "./classifier-jobs.ts";
 import { disposeSessionQuietly } from "./dispose.ts";
 import type { AgentManager } from "./manager.ts";
 import { effectiveThinkingLevel, type ModelTier } from "./models.ts";
@@ -14,24 +32,57 @@ export interface ClassifyOptions<S extends TSchema> {
   user: string;
   schema: S;
   tier?: ModelTier;
+  /** A classification job's chat entry: replaces `tier` (see `CompleteOptions.entry`). */
+  entry?: ChatJobEntry;
   /** Aborts the underlying provider request; a classify that times out passes its signal here. */
   signal?: AbortSignal;
   /** Output token cap (default 256 — classifications are tiny JSON objects). */
   maxTokens?: number;
   /** Sampling temperature (default 0 for deterministic classification). */
   temperature?: number;
+  /**
+   * Retry a failed attempt once on the same model (default true). False for an entry that is not
+   * the last of its job's list: that entry gets one attempt, and the next entry is its retry.
+   */
+  retry?: boolean;
 }
 
 export interface CompleteOptions {
   system?: string;
   user: string;
   tier?: ModelTier;
+  /**
+   * A classification job's chat entry: the completion runs on the entry's model, at the thinking
+   * level of its reference, instead of resolving `tier`.
+   */
+  entry?: ChatJobEntry;
   /** Cap output tokens, forwarded to the provider. */
   maxTokens?: number;
   /** Sampling temperature, forwarded to the provider. */
   temperature?: number;
   /** Aborts the underlying provider request. */
   signal?: AbortSignal;
+}
+
+/** The key of the one question a `choose` call asks; the answer comes back under it. */
+const CHOICE_QUESTION = "decision";
+
+/** What a classifier entry is asked: the state its question is about, and the question. */
+export interface ChoiceRequest {
+  /** JSON state the question is about: a conversation, a message, instructions. */
+  state: ClassifierContext["state"];
+  question: {
+    instructions: string;
+    /** Option key → what the option means. */
+    criteria: Record<string, string>;
+  };
+}
+
+/** A classifier entry's answer: the chosen option key as the model returned it; the job maps it. */
+export interface ChoiceAnswer {
+  choice: string;
+  probabilities: Record<string, number>;
+  confidence: number;
 }
 
 export interface HeadlessRunOptions {
@@ -163,20 +214,38 @@ export class SideRunner {
     system,
     user,
     tier = "processor",
+    entry,
     maxTokens,
     temperature,
     signal,
   }: CompleteOptions): Promise<string> {
-    const { model, fromPiDefaults, thinkingLevel } = this.manager.tiers.resolve(tier);
+    // A job entry names its model and its level, as its list was resolved; any other call runs on
+    // its tier.
+    let model: Model<Api>;
+    let thinkingLevel: ThinkingLevel | undefined;
+    // The log lines name the tier a call came through — and only when one was used.
+    const origin: { tier?: ModelTier } = {};
 
-    if (fromPiDefaults) {
-      this.log.debug(
-        { tier, model: `${model.provider}/${model.id}` },
-        "tier unset — using pi default model",
-      );
+    if (entry != null) {
+      model = entry.model;
+      thinkingLevel = entry.thinkingLevel;
+    } else {
+      const resolved = this.manager.tiers.resolve(tier);
+      model = resolved.model;
+      thinkingLevel = resolved.thinkingLevel;
+      origin.tier = tier;
+
+      if (resolved.fromPiDefaults) {
+        this.log.debug(
+          { tier, model: `${model.provider}/${model.id}` },
+          "tier unset — using pi default model",
+        );
+      }
     }
 
-    this.log.debug({ tier, model: `${model.provider}/${model.id}` }, "side completion starting");
+    const modelRef = `${model.provider}/${model.id}`;
+
+    this.log.debug({ ...origin, model: modelRef }, "side completion starting");
 
     const startedAt = Date.now();
 
@@ -216,8 +285,8 @@ export class SideRunner {
     if (result.stopReason === "error" || result.stopReason === "aborted") {
       this.log.warn(
         {
-          tier,
-          model: `${model.provider}/${model.id}`,
+          ...origin,
+          model: modelRef,
           stopReason: result.stopReason,
           errorMessage: result.errorMessage,
         },
@@ -228,7 +297,7 @@ export class SideRunner {
     }
 
     this.log.debug(
-      { tier, model: `${model.provider}/${model.id}`, durationMs: Date.now() - startedAt },
+      { ...origin, model: modelRef, durationMs: Date.now() - startedAt },
       "side completion finished",
     );
 
@@ -356,18 +425,21 @@ export class SideRunner {
   }
 
   /**
-   * Structured classification: instructs JSON output matching the schema, parses, retries once.
-   * Output is capped and sampled at temperature 0 (overridable), and an abort signal is forwarded
-   * so a slow classify is cancelled at its deadline rather than left racing.
+   * Structured classification: instructs JSON output matching the schema, parses, and retries a
+   * failed attempt once — unless `retry` is off or the call's deadline has passed. Output is capped
+   * and sampled at temperature 0 (overridable), and an abort signal is forwarded so a slow classify
+   * is cancelled at its deadline rather than left racing.
    */
   async classify<S extends TSchema>({
     system,
     user,
     schema,
     tier = "classifier",
+    entry,
     signal,
     maxTokens = 256,
     temperature = 0,
+    retry = true,
   }: ClassifyOptions<S>): Promise<Static<S>> {
     const instruction = `${system}\n\nRespond with a single JSON object matching this JSON Schema — no prose:\n${JSON.stringify(schema)}`;
 
@@ -376,10 +448,12 @@ export class SideRunner {
         system: instruction,
         user: `${user}${extra}`,
         tier,
+        entry,
         maxTokens,
         temperature,
         signal,
       });
+      if (text.trim() === "") throw new JobReplyError("empty reply");
       return parseWithSchema(schema, JSON.parse(extractJson(text)), "classification output");
     };
 
@@ -389,18 +463,103 @@ export class SideRunner {
       // A deadline abort should not burn a second, already-aborted attempt.
       if (signal?.aborted) throw error;
 
+      // The last entry of a job's list is the only one that retries on the same model; any other
+      // entry gets one attempt, and the next entry is its retry.
+      if (!retry) throw error;
+
       this.log.debug({ err: error }, "classification parse failed — retrying once");
 
       try {
         return await attempt("\n\n(Reminder: output ONLY the JSON object, nothing else.)");
       } catch (retryError) {
         this.log.warn(
-          { err: retryError instanceof Error ? retryError.message : String(retryError), tier },
+          {
+            err: retryError instanceof Error ? retryError.message : String(retryError),
+            ...(entry == null ? { tier } : {}),
+          },
           "classification failed after retry",
         );
 
         throw retryError;
       }
     }
+  }
+
+  /**
+   * One choice question over JSON state, through pi's classifier-type models: the call a
+   * classification job's classifier entry makes. Returns the chosen option with its probabilities;
+   * the job maps the key back to what it offered.
+   *
+   * pi's `classify` never rejects, so the failure is read from the result: a stop reason other than
+   * `stop`, or no answer to the question, throws. The credential is resolved by pi at request time.
+   */
+  async choose(
+    entry: ClassifierJobEntry,
+    request: ChoiceRequest,
+    context: JobAttemptContext,
+  ): Promise<ChoiceAnswer> {
+    const { model } = entry;
+
+    // Built only from what the call needs, as `complete` builds its own.
+    const options: ClassifierOptions = {};
+    // pi-ai retries a failing request twice by default. An entry that is not the last makes one
+    // request, so the hand-over waits for that alone; the last keeps pi's retries.
+    if (!context.isLast) options.maxRetries = 0;
+    if (context.signal != null) options.signal = context.signal;
+
+    const result = await this.manager.modelRegistry.classify(
+      model,
+      {
+        state: request.state,
+        questions: { [CHOICE_QUESTION]: { type: "choice", ...request.question } },
+      },
+      options,
+    );
+
+    const answer = result.answers[CHOICE_QUESTION];
+
+    if (result.stopReason !== "stop" || answer?.type !== "choice") {
+      // A provider's message is kept as pi words it; a missing answer has none of its own.
+      const failure =
+        result.stopReason === "stop"
+          ? `no answer to the question "${CHOICE_QUESTION}"`
+          : (result.errorMessage ?? result.stopReason);
+
+      // See DES-004: the runner that walks a job's entries owns the `warn` line of a hand-over, so
+      // this failure stays at `debug` and a hand-over is one warn line.
+      this.log.debug(
+        {
+          model: `${model.provider}/${model.id}`,
+          stopReason: result.stopReason,
+          errorMessage: failure,
+        },
+        "classifier call failed",
+      );
+
+      throw new Error(failure);
+    }
+
+    return {
+      choice: answer.choice,
+      probabilities: answer.probabilities,
+      confidence: answer.confidence,
+    };
+  }
+
+  /**
+   * Runs one classification job over its model list, on every call: the list is resolved when the
+   * call is made, and the shared runner walks it in order until an entry handles the call. A job's
+   * call site passes its two call shapes — one per entry type — and keeps its own fail-open
+   * handling for the {@link ClassificationJobError} every entry failing throws.
+   */
+  async runJob<T>(
+    job: ClassificationJob,
+    shapes: JobShapes<T>,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<T> {
+    return runClassificationJob(job, this.manager.classifierJobs.resolve(job), shapes, {
+      log: this.log,
+      signal: options.signal,
+    });
   }
 }

@@ -1,12 +1,15 @@
 import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 
+import { ConfigError } from "../config/parse.ts";
 import type { Config, ThinkingLevel } from "../config/schema.ts";
+import type { Logger } from "../log.ts";
 import { type ModelRef, type ModelTiers, parseModelRef } from "./models.ts";
 
 /**
  * The three per-turn classification jobs and the model lists they run on. Each job takes an ordered
- * list of entries under `[classification]`; `ClassifierJobs` resolves one against pi's registry.
+ * list of entries under `[classification]`; `ClassifierJobs` resolves one against pi's registry,
+ * and `runClassificationJob` walks it until an entry handles the call.
  */
 export const CLASSIFICATION_JOBS = {
   skillSelection: "skillSelection",
@@ -66,6 +69,61 @@ export class ClassificationJobError extends Error {
     this.failures = failures;
   }
 }
+
+/**
+ * A reply that no strict parser can use. `reason` is already in the log vocabulary — `empty
+ * reply`, `unparseable reply: …`, `no recognized decision` — so a failed attempt reports it as
+ * it was thrown.
+ */
+export class JobReplyError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(reason);
+    this.name = "JobReplyError";
+    this.reason = reason;
+  }
+}
+
+/** The most characters a reason has: a provider's message is kept to its text, on one line. */
+const REASON_CHARS = 200;
+
+/**
+ * `text` on one line, at most {@link REASON_CHARS} characters. A cut that would split a surrogate
+ * pair in two moves past the whole character.
+ */
+const reasonText = (text: string): string => {
+  const kept = text.replace(/\s+/g, " ").trim().slice(0, REASON_CHARS);
+  return (/[\ud800-\udbff]$/u.test(kept) ? kept.slice(0, -1) : kept).trim();
+};
+
+/**
+ * Why one attempt failed, in the log's vocabulary. A {@link JobReplyError} gives its own reason; a
+ * reply that fails its schema is a `schema mismatch`; text that is not JSON is an `unparseable
+ * reply`; anything else is a `provider error`, a missing credential included. Whitespace runs
+ * collapse to one space, and no request header or body is read.
+ */
+export const jobFailureReason = (error: unknown): string => {
+  if (error instanceof JobReplyError) return reasonText(error.reason);
+
+  const prefix =
+    error instanceof ConfigError
+      ? "schema mismatch: "
+      : error instanceof SyntaxError
+        ? "unparseable reply: "
+        : "provider error: ";
+
+  // See DES-004: only the message is read. A provider's error object can carry the request's
+  // authorization header, so the reason never comes from anything else on it.
+  return reasonText(prefix + messageOf(error));
+};
+
+/**
+ * `failed` — every entry that failed, with its reason — for a {@link ClassificationJobError}, and
+ * nothing for any other error. Spread into a call site's fail-open line, which stays one statement.
+ */
+export const jobFailureBindings = (error: unknown): { failed?: JobFailure[] } =>
+  error instanceof ClassificationJobError ? { failed: error.failures } : {};
 
 /** The registry's two lookups: `find` sees chat models, `findOfType` the other model types. */
 type JobRegistry = Pick<ModelRegistry, "find" | "findOfType">;
@@ -173,3 +231,74 @@ export class ClassifierJobs {
         };
   }
 }
+
+/** What a shape is told about the attempt it runs. */
+export interface JobAttemptContext {
+  /** True for the last entry — the only one that keeps the retries the call has today. */
+  isLast: boolean;
+  /** The call's signal, for a job that runs under a deadline. */
+  signal?: AbortSignal;
+}
+
+/** A shape resolves to the job's result or throws; the runner owns order, position and failure. */
+export interface JobShapes<T> {
+  chat(entry: ChatJobEntry, context: JobAttemptContext): Promise<T>;
+  classifier(entry: ClassifierJobEntry, context: JobAttemptContext): Promise<T>;
+}
+
+/**
+ * Runs one call of a job over its entries, in order, until an entry handles it.
+ *
+ * An unusable entry fails without a call, with its reason. A shape that throws fails its entry and
+ * the next one is tried; the first entry to return wins. The first entry's success is one `debug`
+ * line, and a later entry's success is one `warn` line that names every entry that failed before
+ * it. A failing attempt whose call's signal has been aborted has its error rethrown untouched: no
+ * retry, no next entry and no line here — the call site logs its own deadline line.
+ *
+ * Throws a {@link ClassificationJobError} once every entry has failed; the call site turns that
+ * into its fail-open result and line.
+ */
+export const runClassificationJob = async <T>(
+  job: ClassificationJob,
+  entries: readonly JobEntry[],
+  shapes: JobShapes<T>,
+  options: { log: Pick<Logger, "debug" | "warn">; signal?: AbortSignal },
+): Promise<T> => {
+  const { log, signal } = options;
+  const startedAt = Date.now();
+  const failures: JobFailure[] = [];
+
+  for (const [index, entry] of entries.entries()) {
+    const context: JobAttemptContext = { isLast: index === entries.length - 1, signal };
+
+    if (entry.kind === "unusable") {
+      failures.push({ ref: entry.ref, reason: `unusable entry: ${entry.reason}` });
+      continue;
+    }
+
+    try {
+      // Each branch narrows `entry` to the type its shape takes.
+      const result =
+        entry.kind === "chat"
+          ? await shapes.chat(entry, context)
+          : await shapes.classifier(entry, context);
+
+      const line = {
+        job,
+        handledBy: entry.ref,
+        attempts: index + 1,
+        durationMs: Date.now() - startedAt,
+      };
+
+      if (index === 0) log.debug(line, "classification job finished");
+      else log.warn({ ...line, failed: failures }, "classification job used a later entry");
+
+      return result;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      failures.push({ ref: entry.ref, reason: jobFailureReason(error) });
+    }
+  }
+
+  throw new ClassificationJobError(job, failures);
+};

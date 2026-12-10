@@ -1,12 +1,13 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ClassifierJobEntry, JobAttemptContext } from "../../src/agent/classifier-jobs.ts";
 import type { AgentManager } from "../../src/agent/manager.ts";
-import { SideRunner } from "../../src/agent/side-run.ts";
+import { type ChoiceRequest, SideRunner } from "../../src/agent/side-run.ts";
 import type { ThinkingLevel } from "../../src/config/schema.ts";
 import { fakeLogger } from "../git/helpers.ts";
 
@@ -137,5 +138,250 @@ describe("SideRunner.complete on the wire", () => {
     const body = await completeOn({ suffix: "off" });
 
     expectThinking(body, "low");
+  });
+});
+
+/**
+ * What a classifier entry's call puts on the wire, end to end: the real `SideRunner.choose` over
+ * pi's real `ModelRegistry.classify`, on a classifier-type model from pi's built-in catalog. pi's
+ * `classify` never rejects — a failure arrives as a result — so these cases show which failures
+ * arrive, after how many requests, and with what message; the mocked suite in `side-run.test.ts`
+ * shows how `choose` turns one into a thrown error.
+ *
+ * Nothing reaches a model or the network: `fetch` is a stub that answers each request from the
+ * case's script, and the runtime reads a credential file of the test's own.
+ */
+describe("SideRunner.choose on the wire", () => {
+  /** A classifier-type model from pi's built-in catalog: TypeSafe's Jev, on pi's System One API. */
+  const JEV = { provider: "typesafe", id: "jev-latest" } as const;
+  /** Where pi's adapter posts a classification. */
+  const ENDPOINT = "https://api.typesafe.ai/v1/systemone";
+  /** The only credential: stored in the runtime's own file, never passed by Tachikoma. */
+  const KEY = "test-typesafe-key";
+
+  /** The request a job's classifier entry would build, as `side-run.test.ts` does. */
+  const REQUEST: ChoiceRequest = {
+    state: { conversation: "[User]: When are we going?", latest_user_message: "Book a flight" },
+    question: {
+      instructions: "Decide which of the assistant's available skills is worth loading.",
+      criteria: {
+        none: "No skill is clearly relevant to the latest message",
+        travel: "Books travel",
+      },
+    },
+  };
+
+  /** A System One reply that picks `choice`. */
+  const picking = (choice: string) => ({
+    id: "resp-test",
+    usage: { input_tokens: 12, output_tokens: 3 },
+    answers: {
+      decision: {
+        type: "choice",
+        choice,
+        probabilities: { none: 0.12, [choice]: 0.88 },
+        confidence: 0.88,
+      },
+    },
+  });
+
+  const json = (status: number, body: unknown) => async (): Promise<Response> =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  const failure = (status: number, body: string) => async (): Promise<Response> =>
+    new Response(body, { status });
+
+  /** The error `promise` rejects with; the case fails when it resolves instead. */
+  const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> => {
+    try {
+      await promise;
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected the call to reject");
+  };
+
+  /** One request as the stub received it. */
+  interface Sent {
+    url: string;
+    method: string | undefined;
+    authorization: string | null;
+    body: Record<string, unknown>;
+  }
+
+  let runtimeDir: string;
+  let registry: ModelRegistry;
+  let entry: ClassifierJobEntry;
+  /** Each request the stubbed `fetch` received, in order. */
+  let sent: Sent[];
+  /** How the stub answers a request; a case scripts it, by request number. */
+  let answer: (request: number) => Promise<Response>;
+
+  /** Stand in for the global `fetch`: record the request, answer from the case's script. */
+  const classifierFetch = async (...args: Parameters<typeof fetch>): Promise<Response> => {
+    const [url, init] = args;
+    if (String(url) !== ENDPOINT) throw new Error(`unexpected request to ${String(url)}`);
+
+    sent.push({
+      url: String(url),
+      method: init?.method,
+      authorization: new Headers(init?.headers).get("authorization"),
+      body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+    });
+
+    return answer(sent.length);
+  };
+
+  beforeAll(async () => {
+    runtimeDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-offline-"));
+    const authPath = join(runtimeDir, "auth.json");
+    await writeFile(authPath, JSON.stringify({ typesafe: { type: "api_key", key: KEY } }));
+    const modelRuntime = await ModelRuntime.create({
+      authPath,
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    registry = new ModelRegistry(modelRuntime);
+
+    const model = registry.findOfType("classifier", JEV.provider, JEV.id);
+    if (model == null) {
+      throw new Error(`pi's built-in catalog has no classifier-type ${JEV.provider}/${JEV.id}`);
+    }
+    entry = { kind: "classifier", source: "list", ref: `${JEV.provider}/${JEV.id}`, model };
+  });
+
+  afterAll(async () => {
+    await rm(runtimeDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    sent = [];
+    answer = json(200, picking("travel"));
+    vi.stubGlobal("fetch", classifierFetch);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** Run one choice question on the entry; `choose` reaches the manager for nothing but the registry. */
+  const choose = (context: JobAttemptContext, over: ModelRegistry = registry): Promise<unknown> =>
+    new SideRunner({ modelRegistry: over } as unknown as AgentManager, fakeLogger()).choose(
+      entry,
+      REQUEST,
+      context,
+    );
+
+  it("a good answer comes back as one request, with the model, state and one choice question on the wire", async () => {
+    const result = await choose({ isLast: false });
+
+    expect(result).toEqual({
+      choice: "travel",
+      probabilities: { none: 0.12, travel: 0.88 },
+      confidence: 0.88,
+    });
+    expect(sent).toEqual([
+      {
+        url: ENDPOINT,
+        method: "POST",
+        authorization: `Bearer ${KEY}`,
+        body: {
+          model: JEV.id,
+          state: REQUEST.state,
+          questions: { decision: { type: "choice", ...REQUEST.question } },
+        },
+      },
+    ]);
+  });
+
+  it("the stored credential is sent as the bearer token", async () => {
+    await choose({ isLast: false });
+
+    // pi resolves the credential when the request is made, from the runtime's own file: the side
+    // runner passed no key, and nothing of the kind is in Tachikoma's config.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.authorization).toBe(`Bearer ${KEY}`);
+  });
+
+  it("a 401 is one request and an error result, not a rejection", async () => {
+    answer = json(401, { error: "unauthorized" });
+
+    const error = await rejectionOf(choose({ isLast: true }));
+
+    // One request although this entry is the last and pi's retries are on: a 401 fails at once.
+    expect(sent).toHaveLength(1);
+    expect(error).toMatchObject({
+      message: 'System One API error (401): {"error":"unauthorized"}',
+    });
+
+    // The fact behind the thrown error, on pi's own surface: `classify` resolves, with the failure
+    // in the result.
+    const result = await registry.classify(entry.model, {
+      state: {},
+      questions: {
+        decision: { type: "choice", instructions: "Which?", criteria: { none: "None" } },
+      },
+    });
+    expect(result.stopReason).toBe("error");
+    expect(result.answers).toEqual({});
+    expect(result.errorMessage).toBe((error as Error).message);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("a 500 makes one request for an entry that is not the last", async () => {
+    answer = failure(500, "upstream exploded");
+
+    const error = await rejectionOf(choose({ isLast: false }));
+
+    // pi-ai's default on a 500 is two retries; the call caps them, so the hand-over to the next
+    // entry waits for one request.
+    expect(sent).toHaveLength(1);
+    expect(error).toMatchObject({ message: "System One API error (500): upstream exploded" });
+  });
+
+  it("a 500 on the last entry makes three requests", async () => {
+    answer = failure(500, "upstream exploded");
+
+    const error = await rejectionOf(choose({ isLast: true }));
+
+    // pi-ai's default at 1.8.0: two retries, about 0.5 s and 1 s of backoff apart. The last entry
+    // keeps them, and Tachikoma adds no retry of its own around a classifier call.
+    expect(sent).toHaveLength(3);
+    expect(error).toMatchObject({ message: "System One API error (500): upstream exploded" });
+  }, 15_000);
+
+  it("a 200 without an answer fails the call", async () => {
+    answer = json(200, { answers: {} });
+
+    const error = await rejectionOf(choose({ isLast: true }));
+
+    expect(sent).toHaveLength(1);
+    expect(error).toMatchObject({
+      message: "System One API did not return an answer for decision",
+    });
+  });
+
+  it("a missing credential fails the call before any request", async () => {
+    // pi would otherwise take the provider's key from the environment.
+    expect(process.env.TYPESAFE_API_KEY).toBeUndefined();
+
+    // A second runtime, whose credential file does not exist yet: pi finds nothing stored.
+    const bareDir = await mkdtemp(join(tmpdir(), "tachi-side-run-choose-bare-"));
+    try {
+      const bare = new ModelRegistry(
+        await ModelRuntime.create({
+          authPath: join(bareDir, "auth.json"),
+          modelsPath: null,
+          refreshOnCreate: false,
+        }),
+      );
+
+      const error = await rejectionOf(choose({ isLast: true }, bare));
+
+      expect(sent).toHaveLength(0);
+      expect(error).toMatchObject({ message: "Provider is not configured: typesafe" });
+    } finally {
+      await rm(bareDir, { recursive: true, force: true });
+    }
   });
 });
