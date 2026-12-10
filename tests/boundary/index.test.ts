@@ -5,10 +5,12 @@ import {
   type ChatJobEntry,
   type ClassificationJob,
   type ClassifierJobEntry,
+  type JobAttemptContext,
   type JobEntry,
   type JobShapes,
   runClassificationJob,
 } from "../../src/agent/classifier-jobs.ts";
+import type { ChoiceRequest } from "../../src/agent/side-run.ts";
 import { textMessage } from "../../src/domain/message.ts";
 import { SESSION_TOPIC_CHANGED_EVENT } from "../../src/events.ts";
 import type {
@@ -145,8 +147,15 @@ const setup = (config: SetupConfig = {}): SetupResult => {
   };
 };
 
-// A live trunk session whose sessionManager records the collapse (branchWithSummary).
-const makeTrunk = (overrides: Partial<TrunkInbound> = {}): TrunkInbound => {
+/**
+ * A live trunk session whose sessionManager records the collapse (branchWithSummary). `liveBranch`
+ * is what the session answers for the live branch's entries and leaf: what the middleware hands the
+ * topic-shift decision for a classifier-type entry's conversation.
+ */
+const makeTrunk = (
+  overrides: Partial<TrunkInbound> = {},
+  liveBranch: { entries: unknown[]; leafId: string } = { entries: [], leafId: "leaf" },
+): TrunkInbound => {
   const branchWithSummary = vi.fn().mockReturnValue("summary-id");
   const session = {
     systemPrompt: "you are helpful",
@@ -160,8 +169,8 @@ const makeTrunk = (overrides: Partial<TrunkInbound> = {}): TrunkInbound => {
           message: { role: "assistant", content: [{ type: "text", text: "done" }] },
         },
       ],
-      getLeafId: () => "leaf",
-      getEntries: () => [],
+      getLeafId: () => liveBranch.leafId,
+      getEntries: () => liveBranch.entries,
       appendCustomEntry: vi.fn().mockReturnValue("c-1"),
       appendCustomMessageEntry: vi.fn().mockReturnValue("c-2"),
       getEntry: (id: string) =>
@@ -223,8 +232,12 @@ const trunkWithBranch = (
   return makeTrunk({ session, ...overrides });
 };
 
-/** Fork mock whose `prompt` resolves with the given classifier JSON. */
+/**
+ * Fork mock whose turn resolves with the given classifier JSON. `ask` is the read the decision's
+ * chat shape makes; `prompt` sits beside it as on a real fork.
+ */
 const forkDeciding = (decision: string) => ({
+  ask: vi.fn().mockResolvedValue(`{"decision":"${decision}","reason":"r"}`),
   prompt: vi.fn().mockResolvedValue(`{"decision":"${decision}","reason":"r"}`),
   dispose: vi.fn().mockResolvedValue(undefined),
 });
@@ -382,10 +395,7 @@ describe("boundary middleware", () => {
 
   it("collapses the current branch on a classified shift", async () => {
     const { middleware, shadowFork, emit } = setup();
-    shadowFork.mockResolvedValue({
-      prompt: vi.fn().mockResolvedValue('{"decision":"shift","reason":"new topic"}'),
-      dispose: vi.fn().mockResolvedValue(undefined),
-    });
+    shadowFork.mockResolvedValue(forkDeciding("shift"));
 
     const trunk = makeTrunk();
     const next = vi.fn();
@@ -401,10 +411,7 @@ describe("boundary middleware", () => {
 
   it("does not collapse on a classified continue", async () => {
     const { middleware, shadowFork, emit } = setup();
-    shadowFork.mockResolvedValue({
-      prompt: vi.fn().mockResolvedValue('{"decision":"continue","reason":"follow-up"}'),
-      dispose: vi.fn().mockResolvedValue(undefined),
-    });
+    shadowFork.mockResolvedValue(forkDeciding("continue"));
 
     const trunk = makeTrunk();
     const next = vi.fn();
@@ -415,6 +422,73 @@ describe("boundary middleware", () => {
     expect(trunk.session.sessionManager.branchWithSummary).not.toHaveBeenCalled();
     // No topic change on a continue → no event.
     expect(emit).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  // The decision is the `topicShift` classification job: a classifier-type entry answers one choice
+  // question over the live branch's conversation, and its decision is applied exactly as a fork's is.
+  it("a classifier entry decides without a fork and the middleware applies the decision", async () => {
+    const { middleware, choose, runJob, setJobEntries, shadowFork, emit } = setup();
+    setJobEntries("topicShift", [jevEntry]);
+    choose.mockResolvedValue({
+      choice: "shift",
+      probabilities: { continue: 0.05, shift: 0.9, "set-checkpoint": 0.05 },
+      confidence: 0.9,
+    });
+
+    // A live trunk whose session holds three turns on its leaf's path. Each entry names its parent:
+    // with no parent, the leaf's path is the leaf alone.
+    const trunk = makeTrunk(
+      {},
+      {
+        leafId: "e3",
+        entries: [
+          messageEntry("e1", "user", "how do the taxes work?"),
+          { ...messageEntry("e2", "assistant", "you owe nothing yet"), parentId: "e1" },
+          { ...messageEntry("e3", "user", "good"), parentId: "e2" },
+        ],
+      },
+    );
+    const next = vi.fn();
+    const message = textMessage("test", "let's talk about taxes");
+
+    await middleware(message, context(trunk), next);
+
+    // No fork was opened. The job ran with two arguments — no signal and no deadline of Tachikoma's
+    // — and the classifier entry answered one question, as the list's only entry.
+    expect(shadowFork).not.toHaveBeenCalled();
+    expect(runJob.mock.calls[0]).toHaveLength(2);
+    expect(choose).toHaveBeenCalledTimes(1);
+
+    const [entry, request, attempt] = choose.mock.calls[0] as [
+      ClassifierJobEntry,
+      ChoiceRequest,
+      JobAttemptContext,
+    ];
+    expect(entry).toEqual(jevEntry);
+    expect(attempt).toEqual({ isLast: true, signal: undefined });
+
+    // The question is built from what the middleware hands over: the live branch's conversation,
+    // rendered from the session's entries, and the candidate message.
+    expect(request.state.conversation).toBe(
+      ["[User]: how do the taxes work?", "[Assistant]: you owe nothing yet", "[User]: good"].join(
+        "\n\n",
+      ),
+    );
+    expect(request.state.instructions).toContain(
+      "<candidate_user_message>\nlet's talk about taxes\n</candidate_user_message>",
+    );
+    // No checkpoint is active, so set-checkpoint is the checkpoint decision on offer.
+    expect(Object.keys(request.question.criteria)).toEqual(["continue", "shift", "set-checkpoint"]);
+
+    // The decision is applied as a fork's is: the branch collapsed, the topic change signalled, the
+    // shifted response headed, and the message streamed as the new topic's first turn.
+    expect(trunk.session.sessionManager.branchWithSummary).toHaveBeenCalledTimes(1);
+    expect(emit).toHaveBeenCalledWith(SESSION_TOPIC_CHANGED_EVENT, { reason: "auto-shift" });
+    expect(message.metadata.decisionHeader).toMatchObject({
+      label: "🆕 New topic",
+      rollbackable: true,
+    });
     expect(next).toHaveBeenCalledTimes(1);
   });
 
@@ -603,10 +677,7 @@ describe("boundary middleware", () => {
   it("records a /rollback target on an auto-shift but not on /new", async () => {
     // Auto-shift: the decision header (a /rollback target) is attached.
     const auto = setup();
-    auto.shadowFork.mockResolvedValue({
-      prompt: vi.fn().mockResolvedValue('{"decision":"shift","reason":"new topic"}'),
-      dispose: vi.fn().mockResolvedValue(undefined),
-    });
+    auto.shadowFork.mockResolvedValue(forkDeciding("shift"));
     const autoTrunk = makeTrunk();
     const autoMessage = textMessage("test", "new topic");
     await auto.middleware(autoMessage, context(autoTrunk), vi.fn());
@@ -643,10 +714,7 @@ describe("boundary middleware", () => {
 
   it("falls through to the classifier for an unrecorded forced reference", async () => {
     const { middleware, shadowFork } = setup();
-    shadowFork.mockResolvedValue({
-      prompt: vi.fn().mockResolvedValue('{"decision":"continue","reason":"follow-up"}'),
-      dispose: vi.fn().mockResolvedValue(undefined),
-    });
+    shadowFork.mockResolvedValue(forkDeciding("continue"));
     const trunk = earlierBranchTrunk();
     const next = vi.fn();
     const message = textMessage("test", "huh");

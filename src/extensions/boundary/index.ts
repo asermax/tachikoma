@@ -40,11 +40,13 @@ const checkpointSetHeader = (rollbackable: boolean): DecisionHeader => ({
 });
 
 /**
- * Conversation boundaries on the daily trunk. On each idle user message a shadow-fork
- * classifier decides whether the message continues the current topic or starts a new one; a shift
- * collapses the current branch into a `branch_summary` on the trunk and may pull a related prior
- * branch's context. The `ask_branch` tool answers focused questions from any prior branch. Detection
- * is non-invasive (the live session is never mutated by the classifier) and fails open.
+ * Conversation boundaries on the daily trunk. On each idle user message the topic-shift classifier
+ * decides whether the message continues the current topic or starts a new one — from a shadow fork
+ * of the live branch for a chat entry of its model list, or from one choice question put to a
+ * classifier-type model for a classifier entry; a shift collapses the current branch into a
+ * `branch_summary` on the trunk and may pull a related prior branch's context. The `ask_branch` tool
+ * answers focused questions from any prior branch. Detection is non-invasive (the live session is
+ * never mutated by the classifier) and fails open.
  */
 export default defineExtension<BoundaryConfig>({
   name: "boundary",
@@ -274,6 +276,7 @@ export default defineExtension<BoundaryConfig>({
       const decision = await classifyShift(
         {
           shadowFork: app.agent.shadowFork,
+          side: app.agent.side,
           getSystemPrompt: () => trunk.session.systemPrompt,
           log: app.log,
         },
@@ -281,9 +284,15 @@ export default defineExtension<BoundaryConfig>({
           sessionFile: trunk.sessionFile,
           currentBranchHasAssistantTurn: trunk.hasAssistantTurnSinceBase,
           message: message.text,
-          // The classifier runs on a detached shadowFork and cannot read the live trunk, so the active
-          // checkpoint state is injected (S3). It gates which checkpoint decision is even offered.
+          // No entry of the job reads the live trunk's state — a chat entry's fork is detached, a
+          // classifier entry gets only what its request carries — so the active checkpoint state is
+          // injected (S3). It gates which checkpoint decision is even offered.
           checkpointActive: trunk.checkpointId != null,
+          // The live branch as the session holds it, for a classifier entry's conversation.
+          liveBranch: {
+            entries: trunk.session.sessionManager.getEntries(),
+            leafId: trunk.session.sessionManager.getLeafId(),
+          },
         },
       );
 
