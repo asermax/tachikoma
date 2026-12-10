@@ -1,4 +1,4 @@
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -9,6 +9,13 @@ import { defaultConfigPath, loadConfig } from "../src/config/load.ts";
 import { ConfigError, parseWithSchema } from "../src/config/parse.ts";
 import { ConfigSchema } from "../src/config/schema.ts";
 import { resolveTimezone } from "../src/config/timezone.ts";
+
+/** Write a config file into a fresh temp directory and return its path. */
+const writeConfig = async (toml: string): Promise<string> => {
+  const path = join(await mkdtemp(join(tmpdir(), "tachi-config-")), "config.toml");
+  await writeFile(path, toml, "utf8");
+  return path;
+};
 
 describe("config loading", () => {
   it("generates a commented default file on first run", async () => {
@@ -122,6 +129,67 @@ describe("config loading", () => {
     const { config } = await loadConfig(path);
 
     expect(config.scheduler.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  });
+
+  it("keeps each job's list in the written order and leaves the other jobs unset", async () => {
+    const { config } = await loadConfig(
+      await writeConfig(
+        '[classification]\nskillSelection = ["typesafe/jev-latest", "zai/glm-5.4:low"]\nrelatedBranch = ["anthropic/claude-haiku-4-5", "zai/glm-5.4"]\n',
+      ),
+    );
+
+    expect(config.classification).toEqual({
+      skillSelection: ["typesafe/jev-latest", "zai/glm-5.4:low"],
+      relatedBranch: ["anthropic/claude-haiku-4-5", "zai/glm-5.4"],
+    });
+  });
+
+  it("loads a single reference as a one-entry list", async () => {
+    const { config } = await loadConfig(
+      await writeConfig('[classification]\ntopicShift = "zai/glm-5.4:low"\n'),
+    );
+
+    expect(config.classification.topicShift).toEqual(["zai/glm-5.4:low"]);
+  });
+
+  it("keeps an empty list empty", async () => {
+    const { config } = await loadConfig(
+      await writeConfig("[classification]\nskillSelection = []\n"),
+    );
+
+    expect(config.classification.skillSelection).toEqual([]);
+  });
+
+  it("rejects a table for a job key with a ConfigError naming the field", async () => {
+    const path = await writeConfig(
+      '[classification]\nskillSelection = { model = "zai/glm-5.4" }\n',
+    );
+
+    await expect(loadConfig(path)).rejects.toThrow(ConfigError);
+    await expect(loadConfig(path)).rejects.toThrow(/\/classification\/skillSelection/);
+  });
+
+  it("rejects a nested list for a job key with a ConfigError naming the field", async () => {
+    const path = await writeConfig('[classification]\nskillSelection = [["zai/glm-5.4"]]\n');
+
+    await expect(loadConfig(path)).rejects.toThrow(ConfigError);
+    await expect(loadConfig(path)).rejects.toThrow(/\/classification\/skillSelection/);
+  });
+
+  it("documents [classification] and its three keys in the default file, one as a single reference", async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "tachi-config-")), "config.toml");
+
+    await loadConfig(path);
+
+    const text = await readFile(path, "utf8");
+    const example = (key: string): string | undefined =>
+      text.match(new RegExp(`^# ${key} = (.+)$`, "m"))?.[1];
+
+    expect(text).toMatch(/^\[classification\]$/m);
+    expect(example("skillSelection")).toMatch(/^\[/);
+    // A single reference, not a list: the shorthand the section comment documents.
+    expect(example("topicShift")).toMatch(/^"/);
+    expect(example("relatedBranch")).toMatch(/^\[/);
   });
 
   it("re-throws read errors that are not ENOENT", async () => {

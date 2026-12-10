@@ -20,6 +20,19 @@ path = "~/tachikoma"
 # processor = "anthropic/claude-haiku-4-5"   # extraction / mechanical work
 # classifier = "anthropic/claude-haiku-4-5"  # discrete classification
 
+[classification]
+# Ordered model lists for the three per-turn classification jobs. Each entry is
+# "provider/model-id[:thinkingLevel]" and may name a chat model or one of pi's
+# classifier-type (decision) models, e.g. TypeSafe's Jev ("typesafe/jev-latest").
+# The first entry handles a call; when it fails the next entry handles the same
+# call; only when every entry fails does the job fail open (no skill injected,
+# decision "continue", no branch pointer). A job left unset, or set to an empty
+# list, runs on the [agent].classifier role. A classifier-type entry takes no
+# thinking level. A single reference counts as a one-entry list.
+# skillSelection = ["typesafe/jev-latest", "zai/glm-5.4:low"]
+# topicShift = "zai/glm-5.4:low"
+# relatedBranch = ["zai/glm-5.4"]
+
 [logging]
 level = "info"
 pretty = true

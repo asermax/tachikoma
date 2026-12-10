@@ -30,6 +30,20 @@ export const ConfigSchema = Type.Object({
     { default: {} },
   ),
 
+  // Ordered model lists for the three per-turn classification jobs. An entry is
+  // "provider/model-id[:thinkingLevel]" and may name a chat model or a pi
+  // classifier-type model. A job left unset, or set to an empty list, runs on
+  // what the [agent].classifier role resolves to. There is no product-chosen
+  // default.
+  classification: Type.Object(
+    {
+      skillSelection: Type.Optional(Type.Array(Type.String())),
+      topicShift: Type.Optional(Type.Array(Type.String())),
+      relatedBranch: Type.Optional(Type.Array(Type.String())),
+    },
+    { default: {} },
+  ),
+
   logging: Type.Object(
     {
       level: Type.String({ default: "info" }),
