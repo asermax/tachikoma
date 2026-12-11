@@ -1,4 +1,9 @@
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionFactory,
+  McpExtensionOptions,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClassifierJobs } from "../../src/agent/classifier-jobs.ts";
@@ -38,6 +43,11 @@ const h = vi.hoisted(() => {
     settingsState,
     loaderReload: vi.fn(),
     createAgentSessionMock: vi.fn(),
+    // The mcp built-in's factory as the package mock hands it out, and pi's agent dir.
+    createMcpExtensionMock: vi.fn<(options?: McpExtensionOptions) => ExtensionFactory>(() =>
+      vi.fn(),
+    ),
+    mainPiDir: "/home/pi/.pi/agent",
     modelRuntimeCreate: vi.fn((options?: Record<string, unknown>) => ({
       kind: "runtime",
       options,
@@ -69,6 +79,8 @@ const {
   settingsState,
   loaderReload,
   createAgentSessionMock,
+  createMcpExtensionMock,
+  mainPiDir,
   modelRuntimeCreate,
   getApiKeyMock,
   createBranchedSessionMock,
@@ -104,7 +116,8 @@ vi.mock("@earendil-works/pi-coding-agent", () => {
     CONFIG_DIR_NAME: ".pi",
     createCodemodeExtension: vi.fn(() => vi.fn()),
     createToolSearchExtension: vi.fn(() => vi.fn()),
-    createMcpExtension: vi.fn(() => vi.fn()),
+    createMcpExtension: h.createMcpExtensionMock,
+    getAgentDir: () => h.mainPiDir,
     ModelRuntime: {
       create: (options?: Record<string, unknown>) => h.modelRuntimeCreate(options),
     },
@@ -845,6 +858,90 @@ describe("AgentManager.open", () => {
     expect(log.warn).toHaveBeenCalledWith(
       { extensionPath: "builtin:mcp", event: "session_start", err: "boom" },
       "pi extension error",
+    );
+  });
+
+  it("leaves OAuth credentials on pi's default store: createMcpExtension gets no credentials", async () => {
+    // With `credentials` unset, `builtin:mcp` keeps `mcp-auth.json` in pi's agent dir, where
+    // `pi mcp login` writes it. Only the config and the log are Tachikoma's.
+    const manager = await AgentManager.create(
+      makeWorkspace(),
+      makeConfig(),
+      makeSources(),
+      makeLog(),
+    );
+
+    await manager.open();
+
+    const mcpOptions = createMcpExtensionMock.mock.calls[0]?.[0];
+    expect(mcpOptions).not.toHaveProperty("credentials");
+    expect(mcpOptions?.logPath).toBe("/ws/root/.tachikoma/pi/mcp.log");
+    expect(mcpOptions?.loadConfig).toBeTypeOf("function");
+  });
+
+  it("routes builtin:mcp's notifications to the logger, with a sign-in line for a server that needs one", async () => {
+    const NEEDS_SIGN_IN = "MCP servers need attention:\n  saifu: needs sign-in\nRun /mcp to fix.";
+    createMcpExtensionMock.mockReturnValueOnce((pi) => {
+      pi.on("session_start", (_event, ctx) => ctx.ui.notify(NEEDS_SIGN_IN, "warning"));
+      pi.on("turn_start", (_event, ctx) =>
+        ctx.ui.notify(
+          "MCP servers are still connecting; their tools become available once connected.",
+        ),
+      );
+      pi.on("mcp_servers_change", (_event, ctx) =>
+        ctx.ui.notify("MCP failed to load: boom", "error"),
+      );
+    });
+    const log = makeLog();
+    const manager = await AgentManager.create(makeWorkspace(), makeConfig(), makeSources(), log);
+
+    await manager.open();
+
+    // Run the selected `mcp` built-in's factory the way pi's loader does.
+    const builtins = capturedLoaderOptions[0]?.extensionFactories as Array<{
+      name: string;
+      factory: ExtensionFactory;
+    }>;
+    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+    builtins
+      .find((ext) => ext.name === "mcp")
+      ?.factory({
+        on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => {
+          handlers.set(event, handler);
+          return () => {};
+        },
+      } as unknown as ExtensionAPI);
+    const ctx = { hasUI: false, ui: { notify: () => {} } } as unknown as ExtensionContext;
+
+    handlers.get("session_start")?.({ type: "session_start" }, ctx);
+    handlers.get("turn_start")?.({ type: "turn_start" }, ctx);
+    handlers.get("mcp_servers_change")?.({ type: "mcp_servers_change" }, ctx);
+
+    // pi's severities map to logger levels, each line carrying pi's text.
+    expect(log.warn).toHaveBeenCalledWith(
+      { extension: "builtin:mcp", type: "warning", text: NEEDS_SIGN_IN },
+      "pi extension notification",
+    );
+    expect(log.info).toHaveBeenCalledWith(
+      {
+        extension: "builtin:mcp",
+        type: "info",
+        text: "MCP servers are still connecting; their tools become available once connected.",
+      },
+      "pi extension notification",
+    );
+    expect(log.error).toHaveBeenCalledWith(
+      { extension: "builtin:mcp", type: "error", text: "MCP failed to load: boom" },
+      "pi extension notification",
+    );
+    // A server that needs a sign-in gets a line saying where Tachikoma reads credentials and what to run.
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        server: "saifu",
+        credentials: `${mainPiDir}/mcp-auth.json`,
+        signIn: "pi mcp login saifu",
+      },
+      "MCP server needs a sign-in Tachikoma cannot run — sign in with pi's CLI using its own agent dir, for a server that CLI can see",
     );
   });
 

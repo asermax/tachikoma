@@ -388,7 +388,8 @@ export class AgentManager {
     // Fire bindExtensions so pi emits session_start (connecting configured MCP servers) and
     // resources_discover (letting the skills extension contribute workspace skills/). Leave
     // uiContext unset so ctx.hasUI() stays false in headless/Telegram sessions, while routing
-    // extension runtime errors to Tachikoma's logger.
+    // extension runtime errors to Tachikoma's logger; `builtin:mcp`'s notifications reach the
+    // same logger through the wrapper `selectPiBuiltinExtensions` puts on its factory.
     await session.bindExtensions({
       onError: (error) => {
         this.log.warn(
