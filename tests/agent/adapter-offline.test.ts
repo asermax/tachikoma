@@ -1,6 +1,3 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
-
 import {
   type Api,
   type AssistantMessage,
@@ -17,17 +14,16 @@ import type {
 import {
   createAgentSession,
   DefaultResourceLoader,
-  type ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { streamPrompt } from "../../src/agent/adapter.ts";
 import type { AgentEvent } from "../../src/domain/agent-events.ts";
-import { StreamRenderer } from "../../src/extensions/telegram/streaming.ts";
-import type { Logger } from "../../src/log.ts";
+import { type StreamApi, StreamRenderer } from "../../src/extensions/telegram/streaming.ts";
+import { fakeLogger } from "../git/helpers.ts";
 import { type OfflineRuntime, offlineRuntime } from "./helpers.ts";
 
 /**
@@ -42,14 +38,14 @@ import { type OfflineRuntime, offlineRuntime } from "./helpers.ts";
  *
  * Nothing reaches a model or the network: the session's stream function is a stand-in with scripted
  * replies, the credential on disk only satisfies `prompt()`'s auth preflight, and the runtime lives in
- * a temporary directory of its own. The Telegram renderer runs over a recording API so each case can
- * state what the user would read.
+ * a temporary directory of its own while each case's session and settings stay in memory. The Telegram
+ * renderer runs over a recording API so each case can state what the user would read.
  */
 
 /** A model from pi's built-in catalog. The version is pinned, so the entry is stable. */
 const MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
 
-const log = { debug() {}, info() {}, warn() {}, error() {} } as unknown as Logger;
+const log = fakeLogger();
 
 const USAGE: Usage = {
   input: 0,
@@ -62,37 +58,9 @@ const USAGE: Usage = {
 
 type SessionSettings = NonNullable<Parameters<typeof SettingsManager.inMemory>[0]>;
 
-/**
- * Keeps a request open after its text streamed. The loop consumes the text while the request is
- * still the running turn, so a case can steer a message into that turn before it ends.
- */
-interface Hold {
-  /** Resolves once the request's text is out. */
-  entered: Promise<void>;
-  /** The request's completion waits on this. */
-  released: Promise<void>;
-  enter: () => void;
-  release: () => void;
-}
-
-const hold = (): Hold => {
-  let enter!: () => void;
-  let release!: () => void;
-  return {
-    entered: new Promise<void>((resolve) => {
-      enter = resolve;
-    }),
-    released: new Promise<void>((resolve) => {
-      release = resolve;
-    }),
-    enter: () => enter(),
-    release: () => release(),
-  };
-};
-
 type Reply =
-  /** A completed answer; `held` keeps the request open after its text streamed. */
-  | { kind: "text"; text: string; held?: Hold }
+  /** A completed answer; `holdUntil` keeps the request open after its text streamed. */
+  | { kind: "text"; text: string; holdUntil?: Promise<void> }
   /** Text, then a failure pi retries: `fetch failed` reads as transient. */
   | { kind: "textThenError"; text: string }
   /** A `length` stop below the model's output limit: pi omits it and retries after compacting. */
@@ -188,12 +156,11 @@ const scriptedProvider = (replies: readonly Reply[]): AgentSession["agent"]["str
         ? { ...withText(reply.text), stopReason: "length", usage: { ...USAGE, output: 5 } }
         : withText(reply.text);
 
-    if (reply.kind === "text" && reply.held != null) {
+    if (reply.kind === "text" && reply.holdUntil != null) {
       // The text is out; the turn stays open until the case releases it.
-      void reply.held.released.then(() => {
+      void reply.holdUntil.then(() => {
         stream.push({ type: "done", reason: "stop", message });
       });
-      reply.held.enter();
       return stream;
     }
 
@@ -242,42 +209,40 @@ interface SessionOptions {
 
 let runtime: OfflineRuntime;
 let model: Model<Api>;
-let caseDir: string;
 const openSessions: AgentSession[] = [];
 
 /**
- * Open a session the way a main session is opened — a workspace and a pi agent dir of the case's
- * own, on in-memory settings — and install the provider stand-in before the session is used.
+ * Open a session with in-memory settings and session storage, isolated from disk discovery,
+ * and install the provider stand-in before the session is used.
  */
 const openSession = async (options: SessionOptions): Promise<AgentSession> => {
-  const workDir = join(caseDir, "ws");
-  const agentDir = join(caseDir, "agent");
-  const sessionsDir = join(workDir, "sessions");
-  await mkdir(agentDir, { recursive: true });
-  await mkdir(sessionsDir, { recursive: true });
-
   // pi's turn auto-retry stays on, as it is for a main session; the backoff is 1 ms so a retried
   // request follows at once.
   const settings = SettingsManager.inMemory({ retry: { baseDelayMs: 1 }, ...options.settings });
   const loader = new DefaultResourceLoader({
-    cwd: workDir,
-    agentDir,
+    cwd: runtime.dir,
+    agentDir: runtime.dir,
     settingsManager: settings,
     extensionFactories: options.extensionFactories ?? [],
+    noExtensions: true,
+    noSkills: true,
+    noContextFiles: true,
+    noPromptTemplates: true,
+    noThemes: true,
     systemPromptOverride: () => "You are a test assistant.",
   });
   await loader.reload();
 
   const { session } = await createAgentSession({
-    cwd: workDir,
-    agentDir,
+    cwd: runtime.dir,
+    agentDir: runtime.dir,
     model,
     tools: ["echo"],
     customTools: [echoTool],
     resourceLoader: loader,
-    sessionManager: SessionManager.create(workDir, sessionsDir),
+    sessionManager: SessionManager.inMemory(runtime.dir),
     settingsManager: settings,
-    modelRuntime: runtime.runtime as ModelRuntime,
+    modelRuntime: runtime.runtime,
   });
   await session.bindExtensions({});
 
@@ -294,28 +259,25 @@ const collect = async (events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]>
 
 /**
  * Run one exchange to its end, steering a message once its first response has streamed text.
- * `held` is what keeps that response's request open (see `Hold`), so the steer lands inside the
+ * `release` resolves the gate holding that response's request open so the steer lands inside the
  * running turn — pi polls for steering only after a turn ends, whatever the timing — and is
- * released once the steer is queued.
+ * called once the steer is queued.
  */
 const steeredExchange = async (
   session: AgentSession,
   steer: string,
-  held: Hold,
+  release: () => void,
 ): Promise<AgentEvent[]> => {
   const events: AgentEvent[] = [];
-  const iterator = streamPrompt(session, "first message", log)[Symbol.asyncIterator]();
+  let steered = false;
 
-  for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
-    events.push(next.value);
-    if (next.value.kind === "text") break;
-  }
-
-  await session.steer(steer);
-  held.release();
-
-  for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
-    events.push(next.value);
+  for await (const event of streamPrompt(session, "first message", log)) {
+    events.push(event);
+    if (!steered && event.kind === "text") {
+      steered = true;
+      await session.steer(steer);
+      release();
+    }
   }
 
   return events;
@@ -329,7 +291,7 @@ const steeredExchange = async (
  */
 const render = async (events: readonly AgentEvent[]): Promise<string[]> => {
   const texts: string[] = [];
-  const api = {
+  const api: StreamApi = {
     sendMessage: async (_chat: number, text: string) => {
       texts.push(text);
       return { message_id: texts.length };
@@ -339,7 +301,7 @@ const render = async (events: readonly AgentEvent[]): Promise<string[]> => {
       return true;
     },
     deleteMessage: async () => true,
-  } as unknown as ConstructorParameters<typeof StreamRenderer>[0];
+  };
 
   const renderer = new StreamRenderer(api, 1, log);
   for (const event of events) {
@@ -375,25 +337,20 @@ describe("streamPrompt on pi's session: turn boundaries inside one exchange", ()
 
   afterAll(() => runtime.dispose());
 
-  beforeEach(async () => {
-    caseDir = await mkdtemp(join(runtime.dir, "case-"));
-  });
-
-  afterEach(async () => {
+  afterEach(() => {
     for (const session of openSessions.splice(0)) session.dispose();
-    await rm(caseDir, { recursive: true, force: true });
   });
 
   it("announces the turn a steered message opens, and its text starts on a new paragraph", async () => {
-    const held = hold();
+    const gate = Promise.withResolvers<void>();
     const session = await openSession({
       replies: [
-        { kind: "text", text: "End of the text before the steer.", held },
+        { kind: "text", text: "End of the text before the steer.", holdUntil: gate.promise },
         { kind: "text", text: "Start of the text after it." },
       ],
     });
 
-    const events = await steeredExchange(session, "a redirect while you work", held);
+    const events = await steeredExchange(session, "a redirect while you work", gate.resolve);
 
     // One turn after the exchange's first, announced between the two texts and as a plain boundary.
     expect(outline(events)).toEqual(["agent_start", "text", "turn-start", "text", "result"]);
@@ -405,16 +362,16 @@ describe("streamPrompt on pi's session: turn boundaries inside one exchange", ()
   });
 
   it("keeps the text before a steer when the steered turn fails before streaming text", async () => {
-    const held = hold();
+    const gate = Promise.withResolvers<void>();
     const session = await openSession({
       replies: [
-        { kind: "text", text: "End of the text before the steer.", held },
+        { kind: "text", text: "End of the text before the steer.", holdUntil: gate.promise },
         { kind: "fails" },
         { kind: "text", text: "Start of the text after it." },
       ],
     });
 
-    const events = await steeredExchange(session, "a redirect while you work", held);
+    const events = await steeredExchange(session, "a redirect while you work", gate.resolve);
 
     // The turn the steer opened is announced, dies before its first delta, and its replacement is
     // announced as a retry.
