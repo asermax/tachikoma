@@ -234,6 +234,43 @@ describe("Coordinator.submit steering", () => {
     await loop;
   });
 
+  it("queues a non-command message arriving during a notification turn instead of steering it", async () => {
+    const session = createSession();
+    const { coordinator } = makeCoordinator(db, createAgent(session));
+    let submitted = false;
+
+    // The after-restart shape: a notice dispatched while no trunk is live opens the trunk as its
+    // own turn.
+    coordinator.deliver({ text: "Back online", tier: "low" });
+
+    coordinator.attachChannel(
+      createChannel({
+        respond: vi.fn(async (exchange: Exchange) => {
+          // The person's message lands while that notification turn is in flight.
+          if (exchange.message.metadata.origin === "system" && !submitted) {
+            submitted = true;
+            coordinator.submit(textMsg("lol we were about to test saifu"));
+          }
+          for await (const _ of exchange.events) {
+            // drain
+          }
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    // The notification turn finishes on its own; the person's message is the next exchange.
+    await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(2));
+    expect(session.steer).not.toHaveBeenCalled();
+    expect(session.prompt.mock.calls[0]?.[0]).toContain("Back online");
+    expect(session.prompt.mock.calls[1]?.[0]).toBe("lol we were about to test saifu");
+
+    controller.abort();
+    await loop;
+  });
+
   it("does not steer a system-origin message even mid-exchange", async () => {
     const session = createSession({
       prompt: vi.fn(
@@ -1736,7 +1773,7 @@ describe("Coordinator decision-header forwarding (DLT-181)", () => {
 });
 
 describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
-  it("completes the exchange, drains held deliveries, then exits without re-execing mid-exchange", async () => {
+  it("completes the exchange, runs held deliveries as one notification turn, then exits without re-execing mid-exchange", async () => {
     const session = createSession();
     const regs = createRegistrations();
     const processed: string[] = [];
@@ -1755,17 +1792,28 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
     const restart = vi.fn(() => {
       throw new Error("__restart__");
     });
+    // A shutdown hook (as the notifications router registers) pushes what it is still holding.
+    regs.shutdownHooks.push({
+      name: "flush",
+      hook: () => {
+        coordinator.deliver({ text: "hooked notice", tier: "low" });
+      },
+    });
+
+    const turns: InboundMessage[] = [];
     coordinator.attachChannel(
       createChannel({
         deliver,
         shutdownStatus,
         respond: vi.fn(async (exchange: Exchange) => {
-          // The agent's restart_self/upgrade_self tool runs during the exchange and requests a
-          // deferred restart (as app.requestRestart → coordinator.requestRestart would).
-          coordinator.requestRestart(restart);
-          // A held delivery arriving mid-exchange is held (exchanging=true gates the queue flush);
-          // the graceful drain must flush it to the channel before the restart re-execs.
-          coordinator.deliver({ text: "a held notification" });
+          if (turns.length === 0) {
+            // The agent's restart_self/upgrade_self tool runs during the exchange and requests a
+            // deferred restart (as app.requestRestart → coordinator.requestRestart would).
+            coordinator.requestRestart(restart);
+            // A held delivery arriving mid-exchange is held (exchanging=true gates the queue flush).
+            coordinator.deliver({ text: "a held notification" });
+          }
+          turns.push(exchange.message);
           for await (const _ of exchange.events) {
             // drain the streamed response to completion
           }
@@ -1778,22 +1826,63 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
 
     coordinator.submit(textMsg("restart please"));
 
-    // The exchange completed (processor ran) and the loop exited for the deferred restart.
-    await vi.waitFor(() => expect(processed).toEqual(["restart please"]));
+    // The requesting exchange completed, the queue ran as the loop's second and last turn, and
+    // the loop exited for the deferred restart.
     await loop;
 
     // The restarter was NOT invoked by the coordinator — only app.ts consumes it after teardown.
     expect(restart).not.toHaveBeenCalled();
     expect(coordinator.consumeRestartRequest()).toBe(restart);
 
-    // Held deliveries were drained to the channel before the restart.
-    expect(deliver).toHaveBeenCalledWith(
-      expect.objectContaining({ text: expect.stringContaining("a held notification") }),
-    );
+    // The whole queue reached the agent as one system-origin turn, tier-ordered — the exchange
+    // processors saw it too — and nothing was rendered to the channel.
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.metadata).toMatchObject({ origin: "system", boundary: "skip" });
+    expect(processed).toHaveLength(2);
+    const digest = String(processed[1]);
+    expect(digest.indexOf("a held notification")).toBeGreaterThanOrEqual(0);
+    expect(digest.indexOf("a held notification")).toBeLessThan(digest.indexOf("hooked notice"));
+    expect(deliver).not.toHaveBeenCalled();
 
     // The restart was announced on the shutdown surface (vs the plain-shutdown wording).
     expect(shutdownStatus).toHaveBeenCalledWith("Restarting Tachikoma…");
     expect(shutdownStatus).toHaveBeenCalledWith("Restarting now…");
+  });
+
+  it("steers a user message into the final turn", async () => {
+    const session = createSession();
+    const { coordinator } = makeCoordinator(db, createAgent(session));
+    const restart = vi.fn(() => {
+      throw new Error("__restart__");
+    });
+    let exchanges = 0;
+
+    coordinator.attachChannel(
+      createChannel({
+        respond: vi.fn(async (exchange: Exchange) => {
+          exchanges += 1;
+          if (exchanges === 1) {
+            coordinator.requestRestart(restart);
+            coordinator.deliver({ text: "a held notification" });
+          } else {
+            // The person types while the final turn runs: it is their last chance before the
+            // process is replaced, so the message is folded in rather than dropped with the inbox.
+            coordinator.submit(textMsg("one more thing"));
+          }
+          for await (const _ of exchange.events) {
+            // drain
+          }
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+    coordinator.submit(textMsg("restart please"));
+    await loop;
+
+    expect(exchanges).toBe(2);
+    expect(session.steer).toHaveBeenCalledWith("one more thing");
   });
 
   it("does not process a later message once a restart is pending", async () => {
