@@ -251,9 +251,7 @@ describe("Coordinator.submit steering", () => {
             submitted = true;
             coordinator.submit(textMsg("lol we were about to test saifu"));
           }
-          for await (const _ of exchange.events) {
-            // drain
-          }
+          await drainExchange(exchange);
         }),
       }),
     );
@@ -262,7 +260,7 @@ describe("Coordinator.submit steering", () => {
     const loop = coordinator.run(controller.signal);
 
     // The notification turn finishes on its own; the person's message is the next exchange.
-    await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(2), { interval: 1 });
     expect(session.steer).not.toHaveBeenCalled();
     expect(session.prompt.mock.calls[0]?.[0]).toContain("Back online");
     expect(session.prompt.mock.calls[1]?.[0]).toBe("lol we were about to test saifu");
@@ -1869,9 +1867,7 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
             // process is replaced, so the message is folded in rather than dropped with the inbox.
             coordinator.submit(textMsg("one more thing"));
           }
-          for await (const _ of exchange.events) {
-            // drain
-          }
+          await drainExchange(exchange);
         }),
       }),
     );

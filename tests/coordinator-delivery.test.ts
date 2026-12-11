@@ -9,7 +9,7 @@ import type { Channel, Delivery, Exchange } from "../src/channels/types.ts";
 import { Coordinator } from "../src/coordinator.ts";
 import { type AppDatabase, createDatabase, runMigrations } from "../src/db/index.ts";
 import { KeyValueState } from "../src/db/state.ts";
-import type { InboundMessage } from "../src/domain/message.ts";
+import { textMessage } from "../src/domain/message.ts";
 import { EventBus } from "../src/events.ts";
 import { createRegistrations, type Registrations } from "../src/extensions/registrations.ts";
 import type { Logger } from "../src/log.ts";
@@ -20,14 +20,16 @@ const createFakeLog = () => {
   return Object.assign(log, { child: () => log }) as unknown as Logger;
 };
 
+const drainExchange = async (exchange: Exchange): Promise<void> => {
+  for await (const _ of exchange.events) {
+    // drain
+  }
+};
+
 const createChannel = (delivered: Delivery[]): Channel => ({
   name: "test",
   start: vi.fn(),
-  respond: vi.fn(async (exchange: Exchange) => {
-    for await (const _ of exchange.events) {
-      // drain
-    }
-  }),
+  respond: vi.fn(drainExchange),
   deliver: vi.fn(async (delivery: Delivery) => {
     delivered.push(delivery);
   }),
@@ -40,18 +42,16 @@ const fakeSession = () => ({
   messages: [],
   subscribe: () => () => {},
   prompt: vi.fn().mockResolvedValue(undefined),
+  abort: vi.fn().mockResolvedValue(undefined),
   sessionManager: { getEntries: () => [], getLeafId: () => null, getBranch: () => [] },
 });
 
 const noopAgent = { open: vi.fn() } as unknown as AgentManager;
 
-const createRunnableAgent = () =>
+const createRunnableAgent = (session = fakeSession()) =>
   ({
-    open: vi.fn().mockResolvedValue(fakeSession()),
+    open: vi.fn().mockResolvedValue(session),
   }) as unknown as AgentManager;
-
-const agentOver = (session: ReturnType<typeof fakeSession>) =>
-  ({ open: vi.fn().mockResolvedValue(session) }) as unknown as AgentManager;
 
 const makeCoordinator = (
   db: AppDatabase,
@@ -87,6 +87,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -186,20 +187,12 @@ describe("Coordinator restart drain", () => {
       throw new Error("__restart__");
     });
 
-  const message = (text: string): InboundMessage => ({
-    text,
-    channel: "test",
-    receivedAt: new Date(),
-    media: [],
-    metadata: {},
-  });
+  const message = (text: string) => textMessage("test", text);
 
   /** Where a case stands in a restart: `call` is the 1-based number of the exchange being rendered. */
   interface RestartStep {
-    exchange: Exchange;
     call: number;
     coordinator: Coordinator;
-    controller: AbortController;
   }
 
   /**
@@ -226,7 +219,7 @@ describe("Coordinator restart drain", () => {
     const regs = createRegistrations();
     const { coordinator, log } = makeCoordinator(
       db,
-      agentOver(session),
+      createRunnableAgent(session),
       regs,
       options.now,
       options.finalTurnTimeoutMs,
@@ -236,24 +229,17 @@ describe("Coordinator restart drain", () => {
     const turns: Exchange[] = [];
 
     coordinator.attachChannel({
+      ...createChannel(delivered),
       ...options.channel,
-      name: "test",
-      start: vi.fn(),
-      stop: vi.fn(),
       respond: vi.fn(async (exchange: Exchange) => {
         const call = turns.length + 1;
         if (call === (options.requestOn ?? 1)) coordinator.requestRestart(restart);
-        await step({ exchange, call, coordinator, controller });
+        await step({ call, coordinator });
         turns.push(exchange);
         if (call === options.failOn) throw new Error("renderer down");
-        for await (const _ of exchange.events) {
-          // drain
-        }
+        await drainExchange(exchange);
       }),
-      deliver: vi.fn(async (delivery: Delivery) => {
-        delivered.push(delivery);
-      }),
-    } satisfies Channel);
+    });
 
     if (options.onShutdown != null) {
       const register = options.onShutdown;
@@ -330,6 +316,7 @@ describe("Coordinator restart drain", () => {
   });
 
   it("aborts a final turn that exceeds the bound and renders its items to the channel", async () => {
+    vi.useFakeTimers();
     let release: (() => void) | undefined;
     // The final turn's run never finishes on its own; only an abort ends it.
     const session = {
@@ -349,12 +336,14 @@ describe("Coordinator restart drain", () => {
       }),
     };
 
-    const { delivered, log } = await runRestart(
+    const run = runRestart(
       ({ call, coordinator }) => {
         if (call === 1) coordinator.deliver({ text: "a slow notice", tier: "low" });
       },
       { session, finalTurnTimeoutMs: 20 },
     );
+    await vi.advanceTimersByTimeAsync(20);
+    const { delivered, log } = await run;
 
     expect(session.abort).toHaveBeenCalledTimes(1);
     expect(delivered).toHaveLength(1);
@@ -366,6 +355,7 @@ describe("Coordinator restart drain", () => {
   });
 
   it("stops waiting at the bound even when the aborted run never settles", async () => {
+    vi.useFakeTimers();
     const session = {
       ...fakeSession(),
       prompt: vi
@@ -377,12 +367,14 @@ describe("Coordinator restart drain", () => {
       abort: vi.fn(() => new Promise<void>(() => undefined)),
     };
 
-    const { delivered } = await runRestart(
+    const run = runRestart(
       ({ call, coordinator }) => {
         if (call === 1) coordinator.deliver({ text: "a wedged notice", tier: "low" });
       },
       { session, finalTurnTimeoutMs: 20 },
     );
+    await vi.advanceTimersByTimeAsync(20);
+    const { delivered } = await run;
 
     expect(session.abort).toHaveBeenCalledTimes(1);
     expect(delivered).toHaveLength(1);
@@ -390,34 +382,30 @@ describe("Coordinator restart drain", () => {
   });
 
   it("logs the failure of a final turn abandoned at the bound", async () => {
-    const session = {
-      ...fakeSession(),
-      prompt: vi
-        .fn()
-        .mockResolvedValueOnce(undefined)
-        .mockImplementationOnce(() => new Promise<void>(() => undefined)),
-      abort: vi.fn(() => new Promise<void>(() => undefined)),
-    };
+    vi.useFakeTimers();
+    let failTurn!: (error: Error) => void;
 
-    const { log } = await runRestart(
+    const run = runRestart(
       async ({ call, coordinator }) => {
         if (call === 1) coordinator.deliver({ text: "a held notice", tier: "low" });
         if (call === 2) {
-          // The abandoned turn fails only once the bound has already passed.
+          // Stalls the turn past the bound; rejected only after the restart has moved on.
           await new Promise<void>((_resolve, reject) => {
-            setTimeout(() => reject(new Error("late failure")), 60);
+            failTurn = reject;
           });
         }
       },
-      { session, finalTurnTimeoutMs: 20 },
+      { finalTurnTimeoutMs: 20 },
     );
+    await vi.advanceTimersByTimeAsync(20);
+    const { log } = await run;
 
     // Its items were rendered at the bound; the late failure itself must not vanish silently.
-    await vi.waitFor(() =>
-      expect(log.warn).toHaveBeenCalledWith(
-        expect.anything(),
-        "final turn before the restart failed after it was abandoned",
-      ),
+    failTurn(new Error("late failure"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.anything(),
+      "final turn before the restart failed after it was abandoned",
     );
   });
 
@@ -481,7 +469,7 @@ describe("Coordinator restart drain", () => {
 
   it("does not render a digest that already ran", async () => {
     const session = fakeSession();
-    const { coordinator } = makeCoordinator(db, agentOver(session));
+    const { coordinator } = makeCoordinator(db, createRunnableAgent(session));
     const delivered: Delivery[] = [];
     coordinator.attachChannel(createChannel(delivered));
 
@@ -490,7 +478,7 @@ describe("Coordinator restart drain", () => {
     coordinator.deliver({ text: "a notice", tier: "low" });
 
     // With no exchange yet the queue is idle: the notice opened the trunk and ran as its own turn.
-    await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(1), { interval: 1 });
 
     controller.abort();
     await loop;
@@ -503,7 +491,7 @@ describe("Coordinator restart drain", () => {
     const session = fakeSession();
     const { coordinator } = makeCoordinator(
       db,
-      agentOver(session),
+      createRunnableAgent(session),
       createRegistrations(),
       () => current,
     );
@@ -532,7 +520,7 @@ describe("Coordinator restart drain", () => {
 
   it("renders the queue without a turn when no trunk is live at a restart", async () => {
     const session = fakeSession();
-    const { coordinator } = makeCoordinator(db, agentOver(session));
+    const { coordinator } = makeCoordinator(db, createRunnableAgent(session));
     const delivered: Delivery[] = [];
     coordinator.attachChannel(createChannel(delivered));
 
