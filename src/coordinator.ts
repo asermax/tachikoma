@@ -63,18 +63,16 @@ export class Coordinator {
   private deliveryTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Digests dispatched into the inbox that have not started to run, with the items each was built
-   * from. `handle()` drops a digest's entry as it takes it, so what remains belongs to turns that
-   * never started before the loop exited — an exit still owes them to the agent or the channel.
+   * from. `run()` drops a digest's entry as it starts the turn, so what remains belongs to turns
+   * that never started before the loop exited — an exit still owes them to the agent or the channel.
    */
   private readonly unrunDigests = new Map<InboundMessage, QueuedItem[]>();
-  /** True while the in-flight exchange is a notification digest: `submit()` steers nothing into it. */
-  private digestTurn = false;
-  /**
-   * True while the final notification turn before a restart runs. That turn is a live exchange
-   * inside teardown, so `status()` keeps routing to the channel's normal surface.
-   */
-  private finalTurn = false;
-  private exchanging = false;
+  /** Non-null while an exchange is in flight; tracks whether mid-exchange input may steer into it. */
+  private activeExchange: { steerable: boolean } | null = null;
+
+  private get exchanging(): boolean {
+    return this.activeExchange != null;
+  }
   /**
    * A deferred process-restart thunk stashed by `requestRestart` (the `restart_self` /
    * `upgrade_self` tools). Set mid-exchange; checked after each exchange so the run loop
@@ -195,8 +193,7 @@ export class Coordinator {
     // message arriving meanwhile waits for the next exchange instead of being folded into it.
     if (
       !isCommand &&
-      this.exchanging &&
-      !this.digestTurn &&
+      this.activeExchange?.steerable === true &&
       this.active != null &&
       normalized.metadata.origin !== "system"
     ) {
@@ -227,7 +224,7 @@ export class Coordinator {
         channel: normalized.channel,
         queued,
         forceNew,
-        notificationTurn: this.digestTurn,
+        notificationTurn: this.activeExchange?.steerable === false,
       },
       "message enqueued",
     );
@@ -411,11 +408,11 @@ export class Coordinator {
         const fresh = this.lifecycleFresh;
         this.lifecycleFresh = false;
         void this.lifecycleStatus(text, fresh);
-      } else if (this.shuttingDown && !this.finalTurn && this.channel?.shutdownStatus != null) {
+      } else if (this.shuttingDown && !this.exchanging && this.channel?.shutdownStatus != null) {
         // During teardown there is no streaming renderer to host the line, so route to the dedicated
         // shutdown message instead (e.g. per-processor "Post-processing: …" progress shown as part
-        // of the shutdown sequence). The final turn before a restart is an exception: it streams, so
-        // its lines belong to the lead-in that response reclaims.
+        // of the shutdown sequence). The final turn before a restart runs with `exchanging` set: it
+        // streams, so its lines belong to the lead-in that response reclaims.
         void this.channel.shutdownStatus(text);
       } else {
         this.channel?.status?.(text);
@@ -532,8 +529,11 @@ export class Coordinator {
           continue;
         }
 
+        // Taking a dispatched digest off `unrunDigests` starts its turn; regular notification turns
+        // do not absorb steering, so mid-exchange user messages wait for the next exchange.
+        const steerable = !this.unrunDigests.delete(message);
         try {
-          await this.handle(message);
+          await this.handle(message, { steerable });
         } catch (error) {
           this.log.error({ err: error }, "exchange failed");
         }
@@ -916,12 +916,11 @@ export class Coordinator {
 
   // ---- internals ------------------------------------------------------------------
 
-  private async handle(message: InboundMessage): Promise<void> {
-    this.exchanging = true;
-    // Taking a dispatched digest starts its turn: it leaves `unrunDigests` here, and no message is
-    // steered into it while it runs. A digest handed to `handle()` directly (the final turn before
-    // a restart) is never registered, so it still steers.
-    this.digestTurn = this.unrunDigests.delete(message);
+  private async handle(
+    message: InboundMessage,
+    { steerable = true }: { steerable?: boolean } = {},
+  ): Promise<void> {
+    this.activeExchange = { steerable };
 
     const startedAt = Date.now();
 
@@ -952,8 +951,7 @@ export class Coordinator {
 
       await this.runExchangeProcessors(message);
     } finally {
-      this.exchanging = false;
-      this.digestTurn = false;
+      this.activeExchange = null;
       this.rescueOrphanedSteers();
       this.lastExchangeAt = this.now();
 
@@ -1174,9 +1172,12 @@ export class Coordinator {
     this.submit(digest);
   }
 
-  /** The items of every digest dispatched to the inbox that never started; forgets them. */
-  private takeUnrunDigestItems(): QueuedItem[] {
-    const items = [...this.unrunDigests.values()].flat();
+  /** Drain held deliveries plus items from dispatched digests that never started. */
+  private takeUndelivered(): QueuedItem[] {
+    const items = this.heldDeliveries.splice(0);
+    for (const batch of this.unrunDigests.values()) {
+      items.push(...batch);
+    }
     this.unrunDigests.clear();
     return items;
   }
@@ -1189,69 +1190,71 @@ export class Coordinator {
    * along with everything that arrives during it, is left for the channel drain that follows.
    */
   private async deliverQueueBeforeRestart(): Promise<void> {
-    const undelivered = [...this.heldDeliveries.splice(0), ...this.takeUnrunDigestItems()];
-    const items = undelivered.filter((item) => !isImmediate(item));
-
-    // `immediate` deliveries are channel output, not agent work: they stay queued for the drain.
-    this.heldDeliveries.push(...undelivered.filter(isImmediate));
-
     // No live trunk to run the turn in: the drain renders everything.
-    if (items.length === 0 || this.active == null) {
-      this.heldDeliveries.push(...items);
-      return;
+    if (this.active == null) return;
+
+    const items: QueuedItem[] = [];
+    for (const item of this.takeUndelivered()) {
+      // `immediate` deliveries are channel output, not agent work: leave them queued for the drain.
+      if (item.immediate === true) {
+        this.heldDeliveries.push(item);
+      } else {
+        items.push(item);
+      }
     }
+    if (items.length === 0) return;
 
     this.log.info({ count: items.length }, "delivery queue handed to the agent before the restart");
 
-    this.finalTurn = true;
     let timedOut = false;
-    // Resolved when the bound fires. The wait ends there whether or not the aborted run settles:
-    // a run that ignores its abort must not hold the restart.
-    let endWait: (() => void) | null = null;
-    const waitEnded = new Promise<void>((resolve) => {
-      endWait = resolve;
-    });
-    const bound = setTimeout(() => {
-      timedOut = true;
-      void this.active?.session.abort().catch((error) => {
-        this.log.warn({ err: error }, "aborting the final turn failed");
-      });
-      endWait?.();
-    }, this.finalTurnTimeoutMs);
-    bound.unref();
-
-    const turn = this.handle(digestMessage(items, this.channel?.name ?? "system", this.now()));
-    // Once the bound ends the wait nobody awaits the turn. A failure before then was logged by the
-    // race below; a rejection after it belongs to an abandoned turn and is logged here.
-    void turn.catch((error) => {
-      if (timedOut) {
-        this.log.warn(
-          { err: error },
-          "final turn before the restart failed after it was abandoned",
-        );
-      }
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    // Resolves when the bound fires, ending the wait whether or not the aborted run settles: a
+    // run that ignores its abort must not hold the restart.
+    const timeout = new Promise<"timedOut">((resolve) => {
+      bound = setTimeout(() => {
+        timedOut = true;
+        void this.active?.session.abort().catch((error) => {
+          this.log.warn({ err: error }, "aborting the final turn failed");
+        });
+        resolve("timedOut");
+      }, this.finalTurnTimeoutMs);
+      bound.unref();
     });
 
-    try {
-      await Promise.race([turn, waitEnded]);
-    } catch (error) {
-      this.log.error(
-        { err: error },
-        "final turn before the restart failed — rendering the queue to the channel",
-      );
-      this.heldDeliveries.push(...items);
-      return;
-    } finally {
+    // The final turn is the person's last chance before the process is replaced, so it stays
+    // steerable unlike regular notification turns. Mapping both branches to an outcome keeps the
+    // race non-rejecting and routes any rejection — before or after abandonment — through one site.
+    const turn = this.handle(digestMessage(items, this.channel?.name ?? "system", this.now()), {
+      steerable: true,
+    }).then(
+      (): "completed" | "timedOut" => (timedOut ? "timedOut" : "completed"),
+      (error): "failed" => {
+        if (timedOut) {
+          this.log.warn(
+            { err: error },
+            "final turn before the restart failed after it was abandoned",
+          );
+        } else {
+          this.log.error(
+            { err: error },
+            "final turn before the restart failed — rendering the queue to the channel",
+          );
+        }
+        return "failed";
+      },
+    );
+
+    const outcome = await Promise.race([turn, timeout]).finally(() => {
       clearTimeout(bound);
-      this.finalTurn = false;
-    }
+    });
 
-    // An aborted run ends `handle()` without throwing; only the flag tells the outcomes apart.
-    if (timedOut) {
+    if (outcome === "timedOut") {
       this.log.warn(
         { timeoutMs: this.finalTurnTimeoutMs },
         "final turn before the restart timed out — rendering the queue to the channel",
       );
+    }
+    if (outcome !== "completed") {
       this.heldDeliveries.push(...items);
     }
   }
@@ -1266,9 +1269,7 @@ export class Coordinator {
       this.deliveryTimer = null;
     }
 
-    const items = [...this.heldDeliveries.splice(0), ...this.takeUnrunDigestItems()].sort(
-      compareQueued,
-    );
+    const items = this.takeUndelivered().sort(compareQueued);
     if (items.length === 0) return;
 
     try {
@@ -1303,9 +1304,6 @@ const hasAssistantTurnSinceBase = (session: AgentSession, baseId: string | null)
  * hold the restart.
  */
 const FINAL_TURN_TIMEOUT_MS = 120_000;
-
-/** Command UI: an `immediate` delivery is channel output, never agent work. */
-const isImmediate = (item: QueuedItem): boolean => item.immediate === true;
 
 /** The system-origin turn a set of queued items is delivered as. */
 const digestMessage = (items: QueuedItem[], channel: string, receivedAt: Date): InboundMessage => ({
