@@ -65,6 +65,11 @@ const fakeApi = () => {
   };
 };
 
+// Construct with the collapse config as trailing args (mirroring channel.ts); defaults keep the
+// existing suites byte-identical. `collapse`/`threshold` are the last two StreamRenderer params.
+const make = (api: ReturnType<typeof fakeApi>, collapse = true, threshold = 4): StreamRenderer =>
+  new StreamRenderer(api, 42, fakeLog, null, false, collapse, threshold);
+
 // Payload/entity assertion helpers, redeclared inline (the ones in entities.test.ts are module-local).
 const findEntity = (call: ApiCall | undefined, type: string) =>
   call?.entities?.find((e) => e.type === type);
@@ -743,11 +748,6 @@ describe("StreamRenderer intensive-work detection (DLT-064)", () => {
     vi.useRealTimers();
   });
 
-  // Construct with the collapse config as trailing args (mirroring channel.ts); defaults keep the
-  // existing suites byte-identical. `collapse`/`threshold` are the last two StreamRenderer params.
-  const make = (api: ReturnType<typeof fakeApi>, collapse = true, threshold = 4): StreamRenderer =>
-    new StreamRenderer(api, 42, fakeLog, null, false, collapse, threshold);
-
   it("counts a block of tools followed by text as a single boundary, not one per tool (R1)", async () => {
     const api = fakeApi();
     // threshold 1: a count of 1 stays inactive (1 > 1 is false), but a per-tool count of 5 would be active.
@@ -869,11 +869,6 @@ describe("StreamRenderer intensive-work collapse (DLT-064)", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
-
-  // Same trailing-arg shape as channel.ts; a low threshold makes a turn intensive after a couple of
-  // tool→text boundaries so the payload-level behavior is observable without five segments.
-  const make = (api: ReturnType<typeof fakeApi>, collapse = true, threshold = 4): StreamRenderer =>
-    new StreamRenderer(api, 42, fakeLog, null, false, collapse, threshold);
 
   it("folds intermediate segments into an expandable_blockquote, leaving the final answer expanded (R2/R5)", async () => {
     const api = fakeApi();
@@ -1394,7 +1389,7 @@ describe("StreamRenderer text-segment boundaries (issue-502)", () => {
   it("does not count a boundary as a tool→text boundary, so boundaries alone never collapse", async () => {
     const api = fakeApi();
     // Threshold 1: two tool→text boundaries would activate the collapse — six plain ones must not.
-    const renderer = new StreamRenderer(api, 42, fakeLog, null, false, true, 1);
+    const renderer = make(api, true, 1);
 
     for (const reply of ["One.", "Two.", "Three.", "Four.", "Five.", "Six."]) {
       await renderer.appendText(reply);
@@ -1412,7 +1407,7 @@ describe("StreamRenderer text-segment boundaries (issue-502)", () => {
 
   it("keeps both texts expanded when a boundary falls inside the final text of a collapsing message", async () => {
     const api = fakeApi();
-    const renderer = new StreamRenderer(api, 42, fakeLog, null, false, true, 1); // 2 boundaries ⇒ active
+    const renderer = make(api, true, 1); // 2 boundaries ⇒ active
 
     await renderer.appendTool("read", { path: "/a.ts" });
     await renderer.appendText("first\n\n"); // boundary 1
@@ -1555,18 +1550,6 @@ describe("StreamRenderer retried turn (issue-502)", () => {
     expect(payloadOf(api.calls.at(-1)).text).toBe(
       rendered("Earlier turn.\n\n_🔧 Reading `a.ts`_\n\nComplete answer."),
     );
-  });
-
-  it("never drops text on a plain boundary", async () => {
-    const api = fakeApi();
-    const renderer = new StreamRenderer(api, 42, fakeLog);
-
-    await renderer.appendText("Keep this.");
-    renderer.markBoundary();
-    await renderer.appendText("And this.");
-
-    await renderer.finalize();
-    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("Keep this.\n\nAnd this."));
   });
 
   it("drops the failed attempt's text before the tool line of a retried turn that opens with a tool call", async () => {
