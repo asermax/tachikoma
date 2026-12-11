@@ -608,6 +608,12 @@ export class TelegramChannel implements Channel {
             await renderer.appendText(event.text);
             break;
 
+          case "turn-start":
+            // A further assistant turn begins (a steered message was consumed, a tool result
+            // returned, or pi retries the turn): the text that follows is a new segment.
+            renderer.markBoundary({ retry: event.retry === true });
+            break;
+
           case "tool-start":
             // Tools that already push (file/pin/buttons) make a completion push
             // redundant — skip the copy-delete so the user isn't double-notified.

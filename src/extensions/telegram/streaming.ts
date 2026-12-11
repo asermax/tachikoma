@@ -41,8 +41,11 @@ export const composeDecisionHeaderText = (header: DecisionHeader): string => {
  * A running tool shows as a live italic line below the text; when text resumes
  * the tools that ran fold into a persistent `🔧 …` marker baked into the buffer,
  * which both records the activity and supplies the blank line separating one text
- * segment from the next. When the buffer outgrows Telegram's edit limit the full
- * chunks are finalized in place and the tail keeps streaming. Edit failures
+ * segment from the next. A turn boundary (a steered message consumed, a tool
+ * result returned, or a turn pi retries — see {@link StreamRenderer.markBoundary})
+ * opens the next text segment the same way: on its own paragraph, and replacing
+ * the text of a turn pi discarded. When the buffer outgrows Telegram's edit limit
+ * the full chunks are finalized in place and the tail keeps streaming. Edit failures
  * degrade to the plain final-send behavior. Every final message the exchange
  * produces — fresh sends, finalize/overflow edits, broken-path re-sends — is
  * accumulated for the outbound ledger (see `sentChunks`), pruned when deleted.
@@ -88,6 +91,35 @@ export class StreamRenderer {
    * text segment.
    */
   private tailStart = 0;
+  /**
+   * Whether a boundary `markBoundary()` announced is still waiting to be applied. It is applied
+   * only when the new turn's first text arrives (`appendText`) — never on the spot, so a
+   * boundary no text follows adds nothing, and a tool marker baking in front of the text is not
+   * doubled. What the boundary does is `retryDropsSegment`'s to say.
+   */
+  private boundaryPending = false;
+  /**
+   * Whether the turn `markBoundary` announced last — the exchange's first turn before any
+   * announcement — streamed text of its own. A turn that fails before its first delta leaves an
+   * earlier turn's text as the open segment, so this, not `textOpen`, says what a retry replaces.
+   */
+  private turnStreamedText = false;
+  /**
+   * True once a retry is announced for a turn that streamed text (`turnStreamedText` at the
+   * announcement), until the boundary is applied: applying it drops the open text segment, and a
+   * retried turn that opens with a tool call drops it at the tool call (`appendTool`). A retry that
+   * replaces a turn which streamed nothing drops nothing — the open segment is an earlier turn's
+   * delivered text.
+   */
+  private retryDropsSegment = false;
+  /**
+   * Where the open text segment begins in `buffer` — the text streamed since the last tool call or
+   * boundary (`textOpen` says whether one is open). A tool call and an applied boundary close the
+   * open segment; the next text opens one at the buffer's end. Moves with the `buffer` slice in
+   * `commitOverflow`.
+   */
+  private segmentStart = 0;
+  private textOpen = false;
   /**
    * A turn-scoped decision header (R8) anchored above the streamed text. Set before streaming begins
    * and recomposed on every edit so the streamed body never overwrites it (KD9). Dropped (set to null)
@@ -192,6 +224,23 @@ export class StreamRenderer {
     this.header = header;
   }
 
+  /**
+   * A text-segment boundary: a further assistant turn begins, so the next text is a new segment and
+   * starts on its own paragraph (blank-line separated, as a tool marker separates text). With
+   * `retry`, pi discarded the turn that just ended and this one regenerates it: the discarded turn's
+   * text is dropped when the replacement's first output arrives, so the answer is shown once — only
+   * text that turn streamed itself, though; an earlier turn's answer stays. Records the boundary
+   * only — no buffer change, no API call (see `boundaryPending`). Not a tool→text boundary: the
+   * intensive-work count and the collapse split do not move.
+   */
+  markBoundary({ retry = false }: { retry?: boolean } = {}): void {
+    // In a chain of retries the text still open belongs to a discarded turn, so a drop that is due
+    // stays due until the boundary is applied.
+    if (retry) this.retryDropsSegment ||= this.turnStreamedText;
+    this.boundaryPending = true;
+    this.turnStreamedText = false;
+  }
+
   async appendText(text: string): Promise<void> {
     // A boundary forms when text resumes after one or more pending tools (DLT-064). Capture before
     // bakePendingTools clears them, then count one increment for the whole tool block regardless of how
@@ -203,8 +252,14 @@ export class StreamRenderer {
     // the collapse split (the start of the last text segment) advances to here — after the bake. More
     // text in the same segment leaves it untouched, keeping the whole segment expanded as one unit.
     if (hadPending) this.tailStart = this.buffer.length;
+    this.applyBoundary();
+    if (!this.textOpen) {
+      this.segmentStart = this.buffer.length;
+      this.textOpen = true;
+    }
     this.transient = null;
     this.buffer += text;
+    this.turnStreamedText = true;
     await this.flush(false);
   }
 
@@ -213,6 +268,12 @@ export class StreamRenderer {
    * live italic line below the streamed text until the next text replaces it.
    */
   async appendTool(toolName: string, args: Record<string, unknown>): Promise<void> {
+    // A retried turn that opens with a tool call: the discarded turn's text goes now, before the live
+    // line shows it above a tool it never called. The boundary itself waits for the text after the
+    // tool — by then the baked marker supplies the break and no segment is open to drop.
+    if (this.retryDropsSegment) this.dropOpenSegment();
+    // The tool call ends the open text segment: the text that follows is a new one, after the marker.
+    this.textOpen = false;
     this.pendingTools.push({ toolName, args });
     this.transient = `_🔧 ${formatToolActivity(toolName, args)}_`;
     await this.flush(false);
@@ -315,6 +376,40 @@ export class StreamRenderer {
     this.buffer += `${prefix}_🔧 ${summary}_\n\n`;
   }
 
+  /**
+   * Apply the pending boundary now that the new turn's first text arrives. A retry drops the open
+   * text segment only when the turn it replaces streamed that text itself (`retryDropsSegment`); a
+   * turn that failed before its first delta leaves an earlier turn's answer where it is. Text that
+   * precedes a tool call is never dropped either: pi retries one request at a time, so a retry after
+   * a tool result regenerates only what follows the result. After a tool call nothing is left to do
+   * here anyway — `appendTool` closed the open segment, and the marker baked at this text ends the
+   * buffer on a blank line. This closes the open segment; the text that follows opens its own.
+   */
+  private applyBoundary(): void {
+    if (!this.boundaryPending) return;
+
+    if (this.retryDropsSegment) this.dropOpenSegment();
+    this.ensureParagraphBreak();
+    this.boundaryPending = false;
+    this.retryDropsSegment = false;
+    this.textOpen = false;
+  }
+
+  /** End the buffer on a paragraph break, so the text appended next starts on its own paragraph. */
+  private ensureParagraphBreak(): void {
+    if (this.buffer.length === 0 || this.buffer.endsWith("\n\n")) return;
+
+    this.buffer += this.buffer.endsWith("\n") ? "\n" : "\n\n";
+  }
+
+  /**
+   * Drop the open text segment — the text of a turn pi discarded. Chunks an overflow commit already
+   * sent as final messages stay.
+   */
+  private dropOpenSegment(): void {
+    if (this.textOpen) this.buffer = this.buffer.slice(0, this.segmentStart);
+  }
+
   private async flush(force: boolean): Promise<void> {
     if (this.broken) return;
 
@@ -367,7 +462,11 @@ export class StreamRenderer {
     // oversize paragraph with formatting spanning a hard split is the one edge
     // where an entity can be cut here (rare; text always survives).
     const chunks = splitMessage(this.buffer);
+    // The tail is an exact suffix of the buffer, so the open text segment keeps its place relative
+    // to it: its start shifts with the slice, or lands at 0 when the commit cut inside it.
+    const committed = this.buffer.length - (chunks.at(-1)?.length ?? 0);
     this.buffer = chunks.at(-1) ?? "";
+    this.segmentStart = Math.max(0, this.segmentStart - committed);
 
     // Committed chunks render inline — collapse is finalize-only, so an overflow-committed chunk (sent
     // while streaming) never carries its own collapsed block; the turn folds at most once, on the final

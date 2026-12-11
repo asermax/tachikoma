@@ -380,6 +380,113 @@ describe("respond streaming", () => {
     expect(channel.lastOutboundMessageId).toBe(1);
   });
 
+  it("starts the text after a further turn on a new paragraph, in one message", async () => {
+    const { channel, runtime, calls } = makeChannel();
+    await channel.start(runtime);
+
+    // A steered message was consumed mid-exchange: the adapter announces the turn it opened.
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Before the steer." },
+        { kind: "turn-start" },
+        { kind: "text", text: "After it." },
+        { kind: "result", stopReason: "done" },
+      ]),
+    });
+
+    const messageCalls = calls.filter((call) => call.type !== "action");
+    expect(messageCalls).toEqual([
+      { type: "send", text: rendered("Before the steer.\n\nAfter it.") },
+    ]);
+    expect(channel.lastOutboundMessageId).toBe(1);
+  });
+
+  it("shows only the retried answer when pi regenerates a turn", async () => {
+    const { channel, runtime, calls } = makeChannel();
+    await channel.start(runtime);
+
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Partial an" },
+        { kind: "status", text: "Provider hiccup — retrying…" },
+        { kind: "turn-start", retry: true },
+        { kind: "text", text: "Complete answer." },
+        { kind: "result", stopReason: "done" },
+      ]),
+    });
+
+    const messageCalls = calls.filter((call) => call.type !== "action");
+    expect(messageCalls).toEqual([
+      { type: "send", text: rendered("Partial an\n\n_Provider hiccup — retrying…_") },
+      { type: "edit", messageId: 1, text: "Complete answer." },
+    ]);
+  });
+
+  it("renders a tool-separated turn exactly as before when its turn-start arrives", async () => {
+    const { channel, runtime, calls } = makeChannel();
+    await channel.start(runtime);
+
+    // pi announces the turn that follows a tool result too; the baked marker already separates it.
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Hello." },
+        {
+          kind: "tool-start",
+          toolCallId: "t1",
+          toolName: "read",
+          args: { path: "/a/b/notes.md" },
+        },
+        { kind: "turn-start" },
+        { kind: "text", text: "Done." },
+        { kind: "result", stopReason: "done" },
+      ]),
+    });
+
+    const messageCalls = calls.filter((call) => call.type !== "action");
+    expect(messageCalls).toEqual([
+      { type: "send", text: rendered("Hello.\n\n_🔧 Reading /a/b/notes.md_") },
+      {
+        type: "edit",
+        messageId: 1,
+        text: rendered("Hello.\n\n_🔧 Reading `notes.md`_\n\nDone."),
+      },
+    ]);
+  });
+
+  it("keeps the header above both texts and fires one push when a turn boundary follows", async () => {
+    const { channel, runtime, calls } = makeChannel({ pushNotifications: true });
+    await channel.start(runtime);
+
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Before." },
+        { kind: "turn-start" },
+        { kind: "text", text: "After." },
+        { kind: "result", stopReason: "done" },
+      ]),
+      header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
+    });
+
+    // The header surfaces first, the finalized message holds it above both separated texts, and the
+    // completion push copies that one message (id 2) and deletes the streamed original.
+    const messageCalls = calls.filter((call) => call.type !== "action");
+    expect(messageCalls).toEqual([
+      { type: "send", text: rendered("_📌 Checkpoint set — parked_") },
+      {
+        type: "edit",
+        messageId: 1,
+        text: rendered("_📌 Checkpoint set — parked_\n\nBefore.\n\nAfter."),
+      },
+      { type: "copy", messageId: 1 },
+      { type: "delete", messageId: 1 },
+    ]);
+    expect(channel.lastOutboundMessageId).toBe(2);
+  });
+
   it("keeps submitting inbound messages while a response is streaming", async () => {
     const { channel, runtime, submit, dispatchText } = makeChannel();
     await channel.start(runtime);

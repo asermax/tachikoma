@@ -1274,3 +1274,385 @@ describe("StreamRenderer intensive-work collapse (DLT-064)", () => {
     expect(tailText).not.toContain("tail one");
   });
 });
+
+describe("StreamRenderer text-segment boundaries (issue-502)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts the text after a boundary on a new paragraph", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Before the steer.");
+    renderer.markBoundary();
+    await renderer.appendText("After it.");
+
+    expect(await renderer.finalize()).toBe(1);
+    expect(api.calls.at(-1)).toEqual({
+      type: "send",
+      text: rendered("Before the steer.\n\nAfter it."),
+    });
+  });
+
+  it("starts every later text on a new paragraph when several boundaries follow", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // Several steered messages consumed one after the other inside a single exchange.
+    await renderer.appendText("First reply.");
+    renderer.markBoundary();
+    await renderer.appendText("Second reply.");
+    renderer.markBoundary();
+    await renderer.appendText("Third reply.");
+
+    await renderer.finalize();
+    expect(api.calls.at(-1)?.text).toBe(rendered("First reply.\n\nSecond reply.\n\nThird reply."));
+  });
+
+  it("adds nothing when no text precedes the boundary", async () => {
+    const markedApi = fakeApi();
+    const marked = new StreamRenderer(markedApi, 42, fakeLog);
+    const plainApi = fakeApi();
+    const plain = new StreamRenderer(plainApi, 42, fakeLog);
+
+    marked.markBoundary();
+    await marked.appendText("Only text.");
+    await marked.finalize();
+    await plain.appendText("Only text.");
+    await plain.finalize();
+
+    expect(markedApi.calls).toEqual(plainApi.calls);
+  });
+
+  it("adds nothing when no text follows the boundary", async () => {
+    const markedApi = fakeApi();
+    const marked = new StreamRenderer(markedApi, 42, fakeLog);
+    const plainApi = fakeApi();
+    const plain = new StreamRenderer(plainApi, 42, fakeLog);
+
+    // The run ends right after the turn was announced: no separator may be left dangling.
+    await marked.appendText("Before the run ended.");
+    marked.markBoundary();
+    await marked.finalize();
+    await plain.appendText("Before the run ended.");
+    await plain.finalize();
+
+    expect(markedApi.calls).toEqual(plainApi.calls);
+    expect(markedApi.calls.at(-1)).toEqual({ type: "send", text: "Before the run ended." });
+  });
+
+  it("leaves a tool-separated segment byte-identical: the baked marker already supplies the break", async () => {
+    const markedApi = fakeApi();
+    const marked = new StreamRenderer(markedApi, 42, fakeLog);
+    const plainApi = fakeApi();
+    const plain = new StreamRenderer(plainApi, 42, fakeLog);
+
+    for (const renderer of [marked, plain]) {
+      await renderer.appendText("Let me check.");
+      await renderer.appendTool("read", { path: "/a/b/notes.md" });
+      // pi announces the turn that follows the tool result; only `marked` hears it.
+      if (renderer === marked) renderer.markBoundary();
+      await renderer.appendText("Found it.");
+      await renderer.finalize();
+    }
+
+    expect(markedApi.calls).toEqual(plainApi.calls);
+    expect(markedApi.calls.at(-1)).toMatchObject({ type: "edit", messageId: 1 });
+    expect(payloadOf(markedApi.calls.at(-1)).text).toBe(
+      rendered("Let me check.\n\n_🔧 Reading `notes.md`_\n\nFound it."),
+    );
+  });
+
+  it("makes no call and no visible change when marked under a live tool line", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Before.");
+    await renderer.appendTool("read", { path: "/a.ts" });
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("Before.\n\n_🔧 Reading /a.ts_"));
+
+    // Marked while the live line shows: nothing is sent or edited — the boundary waits for text.
+    // The throttle window is passed asynchronously, so a render the mark itself started would land.
+    renderer.markBoundary();
+    await vi.advanceTimersByTimeAsync(EDIT_THROTTLE_MS);
+    expect(api.calls).toHaveLength(1);
+
+    // The text after it is finalized exactly as it would be without the boundary.
+    await renderer.appendText("After.");
+    await renderer.finalize();
+    expect(api.calls).toHaveLength(2);
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("Before.\n\n_🔧 Reading `a.ts`_\n\nAfter."),
+    );
+  });
+
+  it("does not count a boundary as a tool→text boundary, so boundaries alone never collapse", async () => {
+    const api = fakeApi();
+    // Threshold 1: two tool→text boundaries would activate the collapse — six plain ones must not.
+    const renderer = new StreamRenderer(api, 42, fakeLog, null, false, true, 1);
+
+    for (const reply of ["One.", "Two.", "Three.", "Four.", "Five.", "Six."]) {
+      await renderer.appendText(reply);
+      renderer.markBoundary();
+    }
+    await renderer.appendText("Seven.");
+
+    expect(renderer.collapseActive()).toBe(false);
+    await renderer.finalize();
+    expect(findEntity(api.calls.at(-1), "expandable_blockquote")).toBeUndefined();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.\n\nSix.\n\nSeven."),
+    );
+  });
+
+  it("keeps both texts expanded when a boundary falls inside the final text of a collapsing message", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog, null, false, true, 1); // 2 boundaries ⇒ active
+
+    await renderer.appendTool("read", { path: "/a.ts" });
+    await renderer.appendText("first\n\n"); // boundary 1
+    await renderer.appendTool("read", { path: "/b.ts" });
+    await renderer.appendText("final answer\n\n"); // boundary 2 ⇒ active; the tail starts here
+    // A steered message is consumed inside the final text: no tool, so no new unit.
+    renderer.markBoundary();
+    await renderer.appendText("steered answer");
+    await renderer.finalize();
+
+    const last = payloadOf(api.calls.at(-1));
+    const block = mustEntity(api.calls.at(-1), "expandable_blockquote");
+    const blockText = last.text.slice(block.offset, block.offset + block.length);
+    const tailText = last.text.slice(block.offset + block.length);
+    // The split still follows the tool-group → text transition: both texts stay in the expanded tail.
+    expect(blockText).toContain("first");
+    expect(tailText).toContain("final answer");
+    expect(tailText).toContain("steered answer");
+    expect(blockText).not.toContain("steered answer");
+  });
+
+  it("keeps the decision header above both texts", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+    renderer.setHeader({ label: "📌 Checkpoint set", note: "parked", rollbackable: true });
+
+    await renderer.appendText("Before.");
+    renderer.markBoundary();
+    vi.advanceTimersByTime(EDIT_THROTTLE_MS);
+    await renderer.appendText("After.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("_📌 Checkpoint set — parked_\n\nBefore.\n\nAfter."),
+    );
+  });
+});
+
+describe("StreamRenderer retried turn (issue-502)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("replaces the failed attempt's text with the retried turn", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // The failed attempt streams in pieces, pi announces the retry, and the next turn regenerates
+    // the answer: every piece of the failed attempt goes, not only the last.
+    await renderer.appendText("Partial ");
+    await renderer.appendText("answer th");
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete ");
+    await renderer.appendText("answer.");
+
+    await renderer.finalize();
+    expect(api.calls).toHaveLength(2);
+    expect(payloadOf(api.calls.at(-1)).text).toBe("Complete answer.");
+  });
+
+  it("keeps an earlier tool-separated segment and drops only the failed attempt's text", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Let me check.");
+    await renderer.appendTool("read", { path: "/a.ts" });
+    // The next turn's text fails mid-stream (its first words baked the marker) and is regenerated.
+    await renderer.appendText("Partial an");
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete answer.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("Let me check.\n\n_🔧 Reading `a.ts`_\n\nComplete answer."),
+    );
+  });
+
+  it("keeps an earlier text separated by a plain boundary and drops only the failed attempt's text", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("First reply.");
+    renderer.markBoundary();
+    await renderer.appendText("Partial an");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete answer.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("First reply.\n\nComplete answer."));
+  });
+
+  it("drops nothing when the exchange's first turn fails before streaming text", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // The request failed before any text: there is nothing of the failed turn to replace.
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Answer.");
+
+    await renderer.finalize();
+    expect(api.calls).toHaveLength(2);
+    expect(api.calls.at(-1)).toMatchObject({ type: "edit", messageId: 1, text: "Answer." });
+  });
+
+  it("keeps an earlier answer when the turn a steer opened fails before streaming text", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // A steered message is answered by a request that dies before its first delta, and pi retries
+    // it. The text still open is the earlier turn's answer, not the failed turn's.
+    await renderer.appendText("First answer.");
+    renderer.markBoundary();
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Retry answer.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("First answer.\n\nRetry answer."));
+  });
+
+  it("drops nothing when a tool call is still pending at the retry boundary", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // The turn before the failed one ended on a tool call, and the failed turn's request died before
+    // it streamed anything: the earlier turn's text and tool are kept when the replacement starts.
+    await renderer.appendText("Earlier turn.");
+    await renderer.appendTool("read", { path: "/a.ts" });
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete answer.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("Earlier turn.\n\n_🔧 Reading `a.ts`_\n\nComplete answer."),
+    );
+  });
+
+  it("never drops text on a plain boundary", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Keep this.");
+    renderer.markBoundary();
+    await renderer.appendText("And this.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("Keep this.\n\nAnd this."));
+  });
+
+  it("drops the failed attempt's text before the tool line of a retried turn that opens with a tool call", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Partial an");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendTool("read", { path: "/a.ts" });
+
+    // The live line replaced the failed text: the tool shows above nothing from the discarded turn.
+    expect(api.calls).toHaveLength(1);
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("_🔧 Reading /a.ts_"));
+
+    await renderer.appendText("Complete answer.");
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(
+      rendered("_🔧 Reading `a.ts`_\n\nComplete answer."),
+    );
+  });
+
+  it("drops only the uncommitted tail when the failed attempt's text overflowed into a message", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("Kept.");
+    renderer.markBoundary();
+    // The next turn's text overflows the edit limit: the kept text goes out as one final message and
+    // the head of this text as another; only its tail is still streaming when the turn fails.
+    await renderer.appendText("x".repeat(TELEGRAM_MAX_MESSAGE_LENGTH + 100));
+    expect(api.calls.map((call) => call.type)).toEqual(["send", "send"]);
+    expect(payloadOf(api.calls[0]).text).toBe("Kept.");
+
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete answer.");
+
+    await renderer.finalize();
+    // The two committed messages stand; the tail message ends holding the retried text alone.
+    expect(api.calls.map((call) => call.type)).toEqual(["send", "send", "send", "edit"]);
+    expect(api.calls.at(-1)).toMatchObject({ messageId: 3, text: "Complete answer." });
+  });
+
+  it("keeps only the last attempt's text when retries chain", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    await renderer.appendText("First try");
+    await renderer.showTransient("Provider hiccup — retrying…");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Second try");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Third try");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe("Third try");
+  });
+
+  it("keeps a pending retry when a plain boundary follows before any output", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // The replacement turn produced neither text nor a tool call before a further turn opened: the
+    // failed turn's text is still superseded.
+    await renderer.appendText("Partial an");
+    renderer.markBoundary({ retry: true });
+    renderer.markBoundary();
+    await renderer.appendText("Complete answer.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe("Complete answer.");
+  });
+
+  it("keeps the retried answer when a further turn follows it", async () => {
+    const api = fakeApi();
+    const renderer = new StreamRenderer(api, 42, fakeLog);
+
+    // The retry replaced its turn's text. A steered message consumed after it opens a plain boundary,
+    // which has nothing left to drop.
+    await renderer.appendText("Partial an");
+    renderer.markBoundary({ retry: true });
+    await renderer.appendText("Complete answer.");
+    renderer.markBoundary();
+    await renderer.appendText("And more.");
+
+    await renderer.finalize();
+    expect(payloadOf(api.calls.at(-1)).text).toBe(rendered("Complete answer.\n\nAnd more."));
+  });
+});
