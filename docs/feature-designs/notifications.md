@@ -96,12 +96,13 @@ Multiple extensions need to surface out-of-band information to the user (backgro
 
 ### Draining pending notices at shutdown
 
-**Choice**: `index.ts` registers `app.onShutdown("flush", () => router.flushNow())`. `flushNow()` simply calls `flush()`, which clears the window timer and emits the accumulated notices as one delivery. The hook runs during the coordinator's shutdown — after it sets `shuttingDown`, before its final awaited queue drain — so the emitted delivery is queued (the shutdown flag holds every fresh delivery) and then rendered to the channel by that single `await drainQueueToChannel()`.
+**Choice**: `index.ts` registers `app.onShutdown("flush", () => router.flushNow())`. `flushNow()` simply calls `flush()`, which clears the window timer and emits the accumulated notices as one delivery. The hook runs during the coordinator's shutdown — after it sets `shuttingDown`, before its final awaited queue drain — so the emitted delivery is queued (the shutdown flag holds every fresh delivery) and then rendered to the channel by that single `await drainQueueToChannel()` — unless the exit is a deferred restart, in which case the queue the hook just added to is handed to the agent as one final notification turn, and only what that turn does not finish is rendered.
 **Why**: The flush timer is unref'd so it never fires during a clean shutdown, which previously stranded any notice still inside the window. Routing the drain through the coordinator's awaited shutdown digest (rather than delivering straight from the hook) keeps a single ordered exit path and lets the loop await the channel write before closing.
-**Alternatives Considered**: Delivering directly from the hook (would bypass the loop's ordering/awaiting and could race teardown); persisting pending notices to redeliver next run (overkill for ephemeral window contents).
+**Alternatives Considered**: Delivering directly from the hook (would bypass the loop's ordering/awaiting and could race teardown); persisting pending notices to redeliver next run (overkill for ephemeral window contents: a restart already hands them to the agent in its final turn, and only a crash loses them).
 **Consequences**:
 
 - Pro: notices pending at shutdown reach the user instead of dying with the process
+- Pro: at a deferred restart the notices pending in the window are handled as notifications, together with the rest of the loop's queue
 - Con: an urgent notice that arrives _during_ shutdown is held rather than sent immediately — it still goes out in the final flush, just not ahead of teardown
 
 ## System Behavior
@@ -130,6 +131,12 @@ Multiple extensions need to surface out-of-band information to the user (backgro
 **When**: The router handles the second emit
 **Then**: The repeat is suppressed before routing and logged at info — only the first notice is delivered. After the window elapses, an identical notice is delivered again.
 
+### Scenario: notices pending when the agent restarts
+
+**Given**: Non-urgent notices are pending in the flush window when the agent calls `restart_self`
+**When**: The exchange completes
+**Then**: The shutdown hook pushes them into the queue, and the agent handles the whole queue as one final notification turn before the process re-execs.
+
 ### Scenario: a background task fails
 
 **Given**: A background-task run fails (evaluator `error`, max iterations, a thrown error, or a stuck/expired sweep), so the tasks extension emits `{ text: "❌ …", severity: "warning", source: "Background task: …" }` on `notify`
@@ -140,4 +147,4 @@ Multiple extensions need to surface out-of-band information to the user (backgro
 
 - Config lives under `[extensions.notifications]`: `flushWindowSeconds` (30), `dedupTtlSeconds` (60). Delivery timing (idle window, max-hold) is per-tier in the coordinator, not configured here.
 - The `notify_user` tool is bound via `app.agent.use(..., { sessionScopes: ["background"] })`, so it reaches **only** autonomous background task runs — a background task agent calls this single canonical `notify_user` directly (the executor no longer defines its own, see [tasks.md](tasks.md)); the main conversation does not bind it.
-- The flush timer is unref'd so a pending window never keeps the process alive; notices pending at shutdown are drained by an `onShutdown` hook (`router.flushNow()`) into the coordinator's final awaited drain rather than dropped.
+- The flush timer is unref'd so a pending window never keeps the process alive; notices pending at shutdown are drained by an `onShutdown` hook (`router.flushNow()`) into the coordinator's final awaited drain rather than dropped — at a deferred restart, into the final turn before the process is replaced.

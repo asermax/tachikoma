@@ -27,7 +27,7 @@ A `notify_user` tool lets a background-task agent emit notifications through the
 | R6  | The `notify_user` tool lets a background-task agent emit a notification (text, optional title and severity, default `info`); the payload is emitted on the `notify` event with source `agent`, and empty text is rejected. It is registered with `sessionScopes: ["background"]`, so it is bound **only** into autonomous background task runs — not the main conversation, where the agent replies to the user directly and out-of-band notification is meaningless |
 | R7  | A TTL dedup guard suppresses a notification whose `(source + text)` key was already seen within `dedupTtlSeconds` (default 60); suppression applies before severity routing (urgent included), is logged at info, and expired keys are pruned opportunistically                                                                                                                                                                                                      |
 | R8  | Every delivery carries a `tier` derived from severity (`urgent` → Urgent, `warning` → Normal, `info` → Low) so the conversation loop orders notices ahead of lower-tier ones when several drain together; a digest takes the highest tier among its items                                                                                                                                                                                                            |
-| R9  | At shutdown the extension drains any notices still pending in the flush window via an `onShutdown` hook (`router.flushNow()`), so they are pushed into the conversation loop's final awaited delivery drain instead of dying with the process                                                                                                                                                                                                                        |
+| R9  | At shutdown the extension drains any notices still pending in the flush window via an `onShutdown` hook (`router.flushNow()`), so they are pushed into the conversation loop's final awaited delivery drain instead of dying with the process — at a deferred restart the agent handles them in one final turn before the process is replaced, at any other shutdown they are rendered to the channel                                                                |
 
 ## Behaviors
 
@@ -78,7 +78,8 @@ Notices accumulating in the flush window must not be lost when the process winds
 **Acceptance Criteria**:
 
 - Given non-urgent notices pending in the flush window, when shutdown runs, then the registered `onShutdown` hook calls `router.flushNow()`, which clears the window timer and emits the pending notices (one notification, or a digest when several are pending) into the conversation loop's final drain
-- Given the shutdown drain happens, then the emitted delivery is rendered to the channel as part of the loop's final awaited digest rather than dropped — see [conversation-loop.md](conversation-loop.md)
+- Given the shutdown is a signal or a crash, when the drain happens, then the emitted delivery is rendered to the channel as part of the loop's final awaited digest rather than dropped — see [conversation-loop.md](conversation-loop.md)
+- Given the shutdown is a deferred restart (`restart_self` / `upgrade_self`), when the drain happens, then the emitted delivery is relayed or acted on by the agent in the loop's final turn before the process is replaced
 
 ### Payload Tolerance (R0, R1)
 

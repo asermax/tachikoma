@@ -108,15 +108,15 @@ Every orchestrator (`runCheck`, `runUpgrade`, `reconcileStartup`) takes these as
 
 ### Deferred restart reuses the graceful drain
 
-**Choice**: The tools do not call `Restarter.restart()` from inside `execute()`. Instead each tool hands a `() => restarter.restart()` thunk to `app.requestRestart`, which stashes it on the coordinator as a pending-restart flag. After the current exchange completes, the coordinator breaks its run loop, its existing graceful-drain `finally` runs (shutdown hooks → drain held deliveries → status), and `app.ts` invokes the thunk after `channel.stop()` / `scheduler.stopAll()` (with the instance lock released immediately before the re-exec) — so the re-exec is the last thing the process does.
+**Choice**: The tools do not call `Restarter.restart()` from inside `execute()`. Instead each tool hands a `() => restarter.restart()` thunk to `app.requestRestart`, which stashes it on the coordinator as a pending-restart flag. After the current exchange completes, the coordinator breaks its run loop, its existing graceful-drain `finally` runs (shutdown hooks → held deliveries as one final notification turn → status), and `app.ts` invokes the thunk after `channel.stop()` / `scheduler.stopAll()` (with the instance lock released immediately before the re-exec) — so the re-exec is the last thing the process does.
 **Why**: Re-execing from inside the tool killed the exchange mid-stream: the agent's response was cut short and exchange processors, held-delivery drain, and compaction never ran. A restart is exactly a graceful drain plus a re-exec, so reusing the coordinator's drain avoids a second teardown path and guarantees the full exchange lifecycle runs first. The coordinator owns the flag (it owns the exchange loop and the drain); `app.ts` owns the re-exec (only the top level can order it after the channel and scheduler teardown, as the last thing the process does). The post-exchange `if (pendingRestart) break` runs before the run loop's abort check, so a pending restart always wins over a concurrent shutdown signal.
 **Alternatives Considered**: Re-execing directly from the tool (the old behaviour — cuts the response short); aborting the run via the `ShutdownController` from inside the tool (works, but conflates a user-requested restart with crash/signal semantics and adds a force-exit timer that has no place in an intentional restart).
 **Consequences**:
 
 - Pro: The agent's full response is delivered and post-exchange work runs before the process is replaced
 - Pro: No duplicated teardown — the restart rides the same graceful-drain path as a normal shutdown
-- Con: The window between a successful install and the re-exec is wider (the exchange must finish first); a crash in that window leaves the upgrade marker, and the next boot — running the installed version — reconciles it as a success
-- Con: Unprocessed inbox messages arriving after the restart request are dropped (the loop exits); held deliveries are still drained, and the trunk survives, so this is acceptable for an explicit restart
+- Con: The window between a successful install and the re-exec is wider (the exchange must finish first, and any held notifications then run as one final turn); a crash in that window leaves the upgrade marker, and the next boot — running the installed version — reconciles it as a success
+- Con: Unprocessed inbox messages arriving after the restart request are dropped (the loop exits); the undelivered delivery queue is handled as one final notification turn, and the trunk survives, so this is acceptable for an explicit restart
 
 ### In-place re-exec through `process.execve`
 
