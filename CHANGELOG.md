@@ -1,3 +1,10 @@
+## [3.87.1](https://github.com/asermax/tachikoma/compare/v3.87.0...v3.87.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **coordinator:** run queued notifications before restart ([117cab6](https://github.com/asermax/tachikoma/commit/117cab61517e3067b02652988b83d38d69926393))
+
 # [3.87.0](https://github.com/asermax/tachikoma/compare/v3.86.0...v3.87.0) (2026-12-11)
 
 
