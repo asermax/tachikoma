@@ -1,3 +1,11 @@
+# [3.88.0](https://github.com/asermax/tachikoma/compare/v3.87.2...v3.88.0) (2026-12-11)
+
+
+### Features
+
+* **coordinator:** hand live topic to the next trunk on restart close ([73020ca](https://github.com/asermax/tachikoma/commit/73020cad838445940377701f77b3b8969d5bfbf8))
+* **sessions:** persist restart handoffs and attach to fresh trunks ([ff87073](https://github.com/asermax/tachikoma/commit/ff87073a5de5c9796f27512cd98946a1b97226a3))
+
 ## [3.87.2](https://github.com/asermax/tachikoma/compare/v3.87.1...v3.87.2) (2026-12-11)
 
 
