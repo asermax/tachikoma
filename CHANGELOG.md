@@ -1,3 +1,20 @@
+# [3.86.0](https://github.com/asermax/tachikoma/compare/v3.85.0...v3.86.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **agent:** forward the thinking level on side completions ([8b4a66a](https://github.com/asermax/tachikoma/commit/8b4a66a73d2bd36ff7fa2ad37619b74bdf94f974))
+
+
+### Features
+
+* **agent:** make a shadow fork pin its model and fail a turn strictly ([9f717f3](https://github.com/asermax/tachikoma/commit/9f717f35e4f724cf86b9c2dfcf59cb638fac6f73))
+* **agent:** resolve classification job model lists ([e9e7440](https://github.com/asermax/tachikoma/commit/e9e7440beb94cf745ed66435778bf079cba91051))
+* **agent:** run classification jobs over their model lists ([394203d](https://github.com/asermax/tachikoma/commit/394203d5db9b31f0656e50834e974555cd60cd0a))
+* **agent:** run skill selection and related-branch match on a job ([0b6ad46](https://github.com/asermax/tachikoma/commit/0b6ad4692e7100ebdc15f4d6df1355eba963019c))
+* **boundary:** run the topic-shift decision on a job list ([55e58a7](https://github.com/asermax/tachikoma/commit/55e58a79ceb7ae14bf983694e4879ceb8bbeeec3))
+* **config:** add the [classification] section ([6e68873](https://github.com/asermax/tachikoma/commit/6e68873a875024a331ddae4b5f02eab09a4ae5a4))
+
 # [3.85.0](https://github.com/asermax/tachikoma/compare/v3.84.6...v3.85.0) (2026-12-09)
 
 
