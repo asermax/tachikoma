@@ -13,6 +13,7 @@ import {
   settingsWithoutAutoRetry,
 } from "../../src/agent/manager.ts";
 import type { AgentExtensionFactory } from "../../src/extensions/api.ts";
+import { recordingPi } from "./helpers.ts";
 
 const h = vi.hoisted(() => {
   const fsState = { exists: true, size: 100 };
@@ -902,15 +903,8 @@ describe("AgentManager.open", () => {
       name: string;
       factory: ExtensionFactory;
     }>;
-    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
-    builtins
-      .find((ext) => ext.name === "mcp")
-      ?.factory({
-        on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => {
-          handlers.set(event, handler);
-          return () => {};
-        },
-      } as unknown as ExtensionAPI);
+    const { pi, handlers } = recordingPi();
+    builtins.find((ext) => ext.name === "mcp")?.factory(pi);
     const ctx = { hasUI: false, ui: { notify: () => {} } } as unknown as ExtensionContext;
 
     handlers.get("session_start")?.({ type: "session_start" }, ctx);

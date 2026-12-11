@@ -23,6 +23,7 @@ import {
   DefaultResourceLoader,
   type ExtensionFactory,
   getPackageDir,
+  type McpExtensionOptions,
   type McpServerEntry,
   type McpTransportFactory,
   ModelRuntime,
@@ -348,12 +349,21 @@ const NEEDS_SIGN_IN_REPORT =
 const SIGN_IN_MESSAGE =
   "MCP server needs a sign-in Tachikoma cannot run — sign in with pi's CLI using its own agent dir, for a server that CLI can see";
 
-/** The part of pi's credential store a sign-in goes through. */
-interface PiCredentialStoreModule {
-  McpOAuthCredentialStore: new () => {
-    forServer(name: string, url: string): { save(state: unknown): void };
-  };
-}
+/** Wait for pi's report — `text` is the notification it raised — to reach the log. */
+const reportArrived = (log: Logger, text: string): Promise<void> =>
+  vi.waitFor(
+    () =>
+      expect(log.warn).toHaveBeenCalledWith(
+        { extension: "builtin:mcp", type: "warning", text },
+        "pi extension notification",
+      ),
+    { timeout: 4_000, interval: 10 },
+  );
+
+/** The part of pi's credential store a sign-in goes through: the class `McpExtensionOptions.credentials` names. */
+type PiCredentialStoreModule = {
+  McpOAuthCredentialStore: new () => NonNullable<McpExtensionOptions["credentials"]>;
+};
 
 /**
  * Store a sign-in the way `pi mcp login <server>` does: through pi's own default credential
@@ -699,17 +709,9 @@ describe("MCP, codemode, and tool_search offline pi 1.9.0 integration", () => {
     expect(mcpLog).toContain("healthy server online");
 
     // The failure is visible in Tachikoma's log with the server's name and pi's reason.
-    await vi.waitFor(
-      () =>
-        expect(log.warn).toHaveBeenCalledWith(
-          {
-            extension: "builtin:mcp",
-            type: "warning",
-            text: 'MCP servers need attention:\n  broken: failed: mock server "broken" unavailable\nRun /mcp to fix.',
-          },
-          "pi extension notification",
-        ),
-      { timeout: 4_000, interval: 10 },
+    await reportArrived(
+      log,
+      'MCP servers need attention:\n  broken: failed: mock server "broken" unavailable\nRun /mcp to fix.',
     );
     // A server that cannot connect is not a sign-in problem: no line tells the operator to sign in.
     expect(log.warn).not.toHaveBeenCalledWith(
@@ -838,17 +840,6 @@ describe("MCP OAuth sign-ins live in pi's agent dir, and problems reach Tachikom
   const toolNames = (session: AgentSession): string[] =>
     session.getAllTools().map((tool) => tool.name);
 
-  /** Wait for pi's report on `saifu` to reach the log. */
-  const reportArrived = (log: Logger): Promise<void> =>
-    vi.waitFor(
-      () =>
-        expect(log.warn).toHaveBeenCalledWith(
-          { extension: "builtin:mcp", type: "warning", text: NEEDS_SIGN_IN_REPORT },
-          "pi extension notification",
-        ),
-      { timeout: 4_000, interval: 10 },
-    );
-
   const saifuTransport = () =>
     createInMemoryTransportFactory({ saifu: { oauth: true, tools: [BALANCE_TOOL] } });
 
@@ -911,7 +902,7 @@ describe("MCP OAuth sign-ins live in pi's agent dir, and problems reach Tachikom
 
     expect(requests[0]?.toolNames).not.toContain("mcp__saifu__balance");
     expect(presented).toEqual([{ server: "saifu", token: undefined }]);
-    await reportArrived(log);
+    await reportArrived(log, NEEDS_SIGN_IN_REPORT);
   });
 
   it("reports a server with no sign-in once, with its name, where Tachikoma reads credentials, and what to run", async () => {
@@ -926,7 +917,7 @@ describe("MCP OAuth sign-ins live in pi's agent dir, and problems reach Tachikom
     // Session open succeeds and the other tools are usable.
     expect(requests[0]?.toolNames).toContain("codemode");
     expect(requests[0]?.toolNames).not.toContain("mcp__saifu__balance");
-    await reportArrived(log);
+    await reportArrived(log, NEEDS_SIGN_IN_REPORT);
     expect(log.warn).toHaveBeenCalledWith(
       {
         server: "saifu",
@@ -953,10 +944,14 @@ describe("MCP OAuth sign-ins live in pi's agent dir, and problems reach Tachikom
     await declareSaifu();
     const log = fakeLogger();
     const { factory, presented } = saifuTransport();
-    const requests: RecordedRequest[] = [];
-    const session = await openTestSession({ createTransport: factory, requests, turns: [], log });
+    const session = await openTestSession({
+      createTransport: factory,
+      requests: [],
+      turns: [],
+      log,
+    });
     await session.prompt("first turn");
-    await reportArrived(log);
+    await reportArrived(log, NEEDS_SIGN_IN_REPORT);
     expect(toolNames(session)).not.toContain("mcp__saifu__balance");
 
     await signInWithPiCli(mainPiDir, "late-access");
