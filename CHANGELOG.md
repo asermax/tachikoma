@@ -1,3 +1,11 @@
+## [3.87.2](https://github.com/asermax/tachikoma/compare/v3.87.1...v3.87.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **agent:** emit turn-start on later turns in an exchange ([c826140](https://github.com/asermax/tachikoma/commit/c826140ffca31f2175f5fe9cb098e6d70b43288e))
+* **telegram:** separate text segments on turn boundaries ([acc5cd3](https://github.com/asermax/tachikoma/commit/acc5cd3ae917ca0cd19d1131e92dee99280efc87))
+
 ## [3.87.1](https://github.com/asermax/tachikoma/compare/v3.87.0...v3.87.1) (2026-12-11)
 
 
