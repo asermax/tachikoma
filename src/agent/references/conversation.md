@@ -16,7 +16,9 @@ Opt-outs and exceptions:
 - A `/queue ` prefix on a message means it deliberately waits for your next exchange instead
   of steering. Answer it when the current one is done.
 - A `<queued-notifications>` turn never absorbs steering: a message that arrives while one is
-  running waits for your next exchange. Relay or act on the notices first, then handle it.
+  running waits for your next exchange. Relay or act on the notices first, then handle it. The
+  only exception is the harness's last turn before a process restart, which folds messages in
+  as any exchange does.
 - Slash commands never steer — the harness handles them outside your run (a command meant
   for execution must never be interpreted as literal text in the live exchange).
 - Bare argument-taking commands (`/new`, `/queue`, `/skill` with nothing after them) do not
