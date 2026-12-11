@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import type {
   Api,
@@ -21,13 +22,15 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   type ExtensionFactory,
+  getPackageDir,
   type McpServerEntry,
   type McpTransportFactory,
   ModelRuntime,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { disposeSession } from "../../src/agent/dispose.ts";
 import {
@@ -36,10 +39,11 @@ import {
   selectPiBuiltinExtensions,
 } from "../../src/agent/pi-builtins.ts";
 import { provideContext } from "../../src/agent/system-prompt-section.ts";
+import type { Logger } from "../../src/log.ts";
 import { fakeLogger } from "../git/helpers.ts";
 
 /**
- * Offline end-to-end integration suite driving real pi 1.8.0 `AgentSession`, `DefaultResourceLoader`,
+ * Offline end-to-end integration suite driving real pi 1.9.0 `AgentSession`, `DefaultResourceLoader`,
  * QuickJS `codemode`, `tool_search`, and `builtin:mcp` with an in-memory JSON-RPC MCP transport and
  * scripted provider `streamFunction`. Zero network, zero subprocesses (DES-003).
  */
@@ -58,11 +62,22 @@ interface MockMcpServerSpec {
   tools: MockMcpTool[];
   failStart?: boolean;
   logOnInit?: { level: string; logger: string; data: string };
+  /**
+   * Behave like an OAuth-protected server: present the token pi's auth provider holds for the
+   * server, and refuse the session when there is none, the way a 401 does.
+   */
+  oauth?: boolean;
 }
 
 /** Per-transport counters the suite asserts on, in the order transports were created. */
 interface TransportHandle {
   closed: number;
+}
+
+/** The access token a transport presented when it started, per connection attempt. */
+interface PresentedToken {
+  server: string;
+  token: string | undefined;
 }
 
 type JsonRpcMsg = {
@@ -81,10 +96,15 @@ type JsonRpcMsg = {
  */
 const createInMemoryTransportFactory = (
   specs: Record<string, MockMcpServerSpec>,
-): { factory: McpTransportFactory; handles: TransportHandle[] } => {
+): {
+  factory: McpTransportFactory;
+  handles: TransportHandle[];
+  presented: PresentedToken[];
+} => {
   const handles: TransportHandle[] = [];
+  const presented: PresentedToken[] = [];
 
-  const factory: McpTransportFactory = (entry: McpServerEntry) => {
+  const factory: McpTransportFactory = (entry: McpServerEntry, _cwd, authProvider) => {
     const spec = specs[entry.name];
     const handle: TransportHandle = { closed: 0 };
     handles.push(handle);
@@ -101,6 +121,11 @@ const createInMemoryTransportFactory = (
       async start() {
         if (spec == null || spec.failStart) {
           throw new Error(`mock server "${entry.name}" unavailable`);
+        }
+        if (spec.oauth) {
+          const token = await authProvider?.token();
+          presented.push({ server: entry.name, token });
+          if (!token) throw new McpOAuthAuthorizationRequiredError();
         }
       },
       async send(rawMessage) {
@@ -189,7 +214,7 @@ const createInMemoryTransportFactory = (
     };
   };
 
-  return { factory, handles };
+  return { factory, handles, presented };
 };
 
 interface RecordedRequest {
@@ -260,6 +285,12 @@ let modelRuntime: ModelRuntime;
 let model: Model<Api>;
 let workspaceDir: string;
 let piDir: string;
+/**
+ * A stand-in for pi's own agent dir (`~/.pi/agent`): `PI_CODING_AGENT_DIR` points here for every
+ * test, so the MCP OAuth credentials Tachikoma leaves on pi's default store are read from and
+ * written to a temporary directory, never from the operator's home.
+ */
+let mainPiDir: string;
 const openSessions: AgentSession[] = [];
 
 /** Write a JSON file (`mcp.json`, `settings.json`) into the pi agent dir. */
@@ -291,14 +322,71 @@ beforeEach(async () => {
   workspaceDir = await mkdtemp(join(tmpdir(), "tachi-mcp-int-ws-"));
   piDir = join(workspaceDir, ".tachikoma", "pi");
   await mkdir(join(piDir, "sessions"), { recursive: true });
+  mainPiDir = await mkdtemp(join(tmpdir(), "tachi-mcp-int-main-pi-"));
+  vi.stubEnv("PI_CODING_AGENT_DIR", mainPiDir);
 });
 
 afterEach(async () => {
   for (const session of openSessions.splice(0)) {
     await disposeSession(session);
   }
+  vi.unstubAllEnvs();
   await rm(workspaceDir, { recursive: true, force: true });
+  await rm(mainPiDir, { recursive: true, force: true });
 });
+
+const SAIFU_URL = "https://saifu.example/mcp";
+const BALANCE_TOOL: MockMcpTool = {
+  name: "balance",
+  description: "Account balance",
+  inputSchema: { type: "object", properties: {} },
+  call: () => "balance-ok",
+};
+/** pi's report once a server's connection attempt ended without a sign-in. */
+const NEEDS_SIGN_IN_REPORT =
+  "MCP servers need attention:\n  saifu: needs sign-in\nRun /mcp to fix.";
+const SIGN_IN_MESSAGE =
+  "MCP server needs a sign-in Tachikoma cannot run — sign in with pi's CLI using its own agent dir, for a server that CLI can see";
+
+/** The part of pi's credential store a sign-in goes through. */
+interface PiCredentialStoreModule {
+  McpOAuthCredentialStore: new () => {
+    forServer(name: string, url: string): { save(state: unknown): void };
+  };
+}
+
+/**
+ * Store a sign-in the way `pi mcp login <server>` does: through pi's own default credential
+ * store, which keeps `mcp-auth.json` in pi's agent dir. That store is not exported, so it is
+ * loaded from the installed package; a pi upgrade that moves the module fails here.
+ */
+const signInWithPiCli = async (agentDir: string, accessToken: string): Promise<void> => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  try {
+    const moduleUrl = pathToFileURL(
+      join(getPackageDir(), "dist", "extensions", "mcp", "oauth.js"),
+    ).href;
+    const storeModule = (await import(moduleUrl)) as PiCredentialStoreModule;
+    await new storeModule.McpOAuthCredentialStore().forServer("saifu", SAIFU_URL).save({
+      serverUrl: SAIFU_URL,
+      tokens: {
+        access_token: accessToken,
+        token_type: "Bearer",
+        refresh_token: `${accessToken}-refresh`,
+      },
+      tokensExpireAt: Date.now() + 3_600_000,
+    });
+  } finally {
+    vi.stubEnv("PI_CODING_AGENT_DIR", mainPiDir);
+  }
+};
+
+/** Declare `saifu`, an OAuth-protected HTTP server, in `{piDir}/mcp.json`. */
+const declareSaifu = async (): Promise<void> => {
+  await writePiConfig("mcp.json", {
+    mcpServers: { saifu: { url: SAIFU_URL, oauth: {}, exposure: "direct" } },
+  });
+};
 
 interface OpenTestSessionOptions {
   bare?: boolean;
@@ -309,6 +397,8 @@ interface OpenTestSessionOptions {
   createTransport: McpTransportFactory;
   requests: RecordedRequest[];
   turns: ScriptedTurn[];
+  /** The logger `builtin:mcp`'s notifications go to; a fresh fake when omitted. */
+  log?: Logger;
 }
 
 const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSession> => {
@@ -316,7 +406,7 @@ const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSe
   // The same two steps AgentManager.open() takes: pi's built-ins first, then the tools option.
   const piBuiltins = selectPiBuiltinExtensions(options, {
     piDir,
-    log: fakeLogger(),
+    log: options.log ?? fakeLogger(),
     mcpOptions: { createTransport: options.createTransport, startupWaitMs: 2_000 },
   });
 
@@ -354,7 +444,7 @@ const openTestSession = async (options: OpenTestSessionOptions): Promise<AgentSe
   return session;
 };
 
-describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
+describe("MCP, codemode, and tool_search offline pi 1.9.0 integration", () => {
   it("connects direct MCP servers across main, fork, and background sessions with dual direct+codemode reachability and clean shutdown (AC2, AC5, AC9)", async () => {
     await writePiConfig("mcp.json", {
       mcpServers: {
@@ -593,10 +683,12 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     });
 
     const requests: RecordedRequest[] = [];
+    const log = fakeLogger();
     const session = await openTestSession({
       createTransport: factory,
       requests,
       turns: [],
+      log,
     });
 
     await session.prompt("check health");
@@ -605,6 +697,25 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     const mcpLog = await readFile(join(piDir, "mcp.log"), "utf8");
     expect(mcpLog).toContain("[healthy]");
     expect(mcpLog).toContain("healthy server online");
+
+    // The failure is visible in Tachikoma's log with the server's name and pi's reason.
+    await vi.waitFor(
+      () =>
+        expect(log.warn).toHaveBeenCalledWith(
+          {
+            extension: "builtin:mcp",
+            type: "warning",
+            text: 'MCP servers need attention:\n  broken: failed: mock server "broken" unavailable\nRun /mcp to fix.',
+          },
+          "pi extension notification",
+        ),
+      { timeout: 4_000, interval: 10 },
+    );
+    // A server that cannot connect is not a sign-in problem: no line tells the operator to sign in.
+    expect(log.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ signIn: expect.anything() }),
+      expect.anything(),
+    );
   });
 
   it("skips built-ins on built-in-only fork allowlists and loads+filters when an allowlist names MCP tools (AC7)", async () => {
@@ -715,5 +826,146 @@ describe("MCP, codemode, and tool_search offline pi 1.8.0 integration", () => {
     expect(new Set(session.getAllTools().map((tool) => tool.name))).toEqual(
       PI_NON_MCP_BUILTIN_TOOLS,
     );
+  });
+});
+
+/**
+ * Tachikoma leaves `McpExtensionOptions.credentials` unset, so `builtin:mcp` keeps OAuth state in
+ * pi's own store: the `mcp-auth.json` of pi's agent dir (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`),
+ * which is also where `pi mcp login` writes. Nothing is read from `{piDir}`.
+ */
+describe("MCP OAuth sign-ins live in pi's agent dir, and problems reach Tachikoma's log", () => {
+  const toolNames = (session: AgentSession): string[] =>
+    session.getAllTools().map((tool) => tool.name);
+
+  /** Wait for pi's report on `saifu` to reach the log. */
+  const reportArrived = (log: Logger): Promise<void> =>
+    vi.waitFor(
+      () =>
+        expect(log.warn).toHaveBeenCalledWith(
+          { extension: "builtin:mcp", type: "warning", text: NEEDS_SIGN_IN_REPORT },
+          "pi extension notification",
+        ),
+      { timeout: 4_000, interval: 10 },
+    );
+
+  const saifuTransport = () =>
+    createInMemoryTransportFactory({ saifu: { oauth: true, tools: [BALANCE_TOOL] } });
+
+  it("reads a sign-in pi's CLI stored in pi's agent dir in main, fork, and background sessions, never from {piDir}", async () => {
+    await declareSaifu();
+    await signInWithPiCli(mainPiDir, "cli-access");
+    const { factory, presented } = saifuTransport();
+
+    const mainRequests: RecordedRequest[] = [];
+    const main = await openTestSession({
+      createTransport: factory,
+      requests: mainRequests,
+      turns: [],
+    });
+    await main.prompt("main turn");
+    expect(mainRequests[0]?.toolNames).toContain("mcp__saifu__balance");
+
+    const mainFile = main.sessionFile;
+    await disposeSession(main);
+    openSessions.splice(openSessions.indexOf(main), 1);
+
+    const forkRequests: RecordedRequest[] = [];
+    const fork = await openTestSession({
+      forkFromFile: mainFile,
+      createTransport: factory,
+      requests: forkRequests,
+      turns: [],
+    });
+    await fork.prompt("fork turn");
+    expect(forkRequests[0]?.toolNames).toContain("mcp__saifu__balance");
+
+    const backgroundRequests: RecordedRequest[] = [];
+    const background = await openTestSession({
+      bare: true,
+      bindBackgroundFactories: true,
+      createTransport: factory,
+      requests: backgroundRequests,
+      turns: [],
+    });
+    await background.prompt("background turn");
+    expect(backgroundRequests[0]?.toolNames).toContain("mcp__saifu__balance");
+
+    // Every connection presented the access token pi's CLI stored.
+    expect(presented.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(presented.map((attempt) => attempt.token))).toEqual(new Set(["cli-access"]));
+    // pi's store lives in pi's agent dir: no credential file was written under {piDir}.
+    await expect(readdir(piDir)).resolves.not.toContain("mcp-auth.json");
+  });
+
+  it("does not read a sign-in made against the Tachikoma agent dir: the server still needs a sign-in", async () => {
+    // `PI_CODING_AGENT_DIR={workspace}/.tachikoma/pi pi mcp login saifu` stores the sign-in here.
+    await declareSaifu();
+    await signInWithPiCli(piDir, "tachikoma-dir-access");
+    const log = fakeLogger();
+    const { factory, presented } = saifuTransport();
+
+    const requests: RecordedRequest[] = [];
+    const session = await openTestSession({ createTransport: factory, requests, turns: [], log });
+    await session.prompt("hi");
+
+    expect(requests[0]?.toolNames).not.toContain("mcp__saifu__balance");
+    expect(presented).toEqual([{ server: "saifu", token: undefined }]);
+    await reportArrived(log);
+  });
+
+  it("reports a server with no sign-in once, with its name, where Tachikoma reads credentials, and what to run", async () => {
+    await declareSaifu();
+    const log = fakeLogger();
+    const { factory } = saifuTransport();
+    const requests: RecordedRequest[] = [];
+    const session = await openTestSession({ createTransport: factory, requests, turns: [], log });
+
+    await session.prompt("first turn");
+
+    // Session open succeeds and the other tools are usable.
+    expect(requests[0]?.toolNames).toContain("codemode");
+    expect(requests[0]?.toolNames).not.toContain("mcp__saifu__balance");
+    await reportArrived(log);
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        server: "saifu",
+        credentials: join(mainPiDir, "mcp-auth.json"),
+        signIn: "pi mcp login saifu",
+      },
+      SIGN_IN_MESSAGE,
+    );
+    // pi's default store created its empty file in pi's agent dir; nothing was written under {piDir}.
+    await expect(readFile(join(mainPiDir, "mcp-auth.json"), "utf8")).resolves.toBe("{}");
+    await expect(readdir(piDir)).resolves.not.toContain("mcp-auth.json");
+
+    // Reported once: a later turn that still lacks the sign-in does not repeat it.
+    await session.prompt("second turn");
+    const reports = vi
+      .mocked(log.warn)
+      .mock.calls.filter(
+        ([bindings]) => (bindings as { text?: string }).text === NEEDS_SIGN_IN_REPORT,
+      );
+    expect(reports).toHaveLength(1);
+  });
+
+  it("picks up a sign-in made while the session is open on its next turn", async () => {
+    await declareSaifu();
+    const log = fakeLogger();
+    const { factory, presented } = saifuTransport();
+    const requests: RecordedRequest[] = [];
+    const session = await openTestSession({ createTransport: factory, requests, turns: [], log });
+    await session.prompt("first turn");
+    await reportArrived(log);
+    expect(toolNames(session)).not.toContain("mcp__saifu__balance");
+
+    await signInWithPiCli(mainPiDir, "late-access");
+    await session.prompt("second turn");
+
+    await vi.waitFor(() => expect(toolNames(session)).toContain("mcp__saifu__balance"), {
+      timeout: 4_000,
+      interval: 10,
+    });
+    expect(presented.at(-1)).toEqual({ server: "saifu", token: "late-access" });
   });
 });
