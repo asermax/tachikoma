@@ -1,3 +1,10 @@
+# [3.87.0](https://github.com/asermax/tachikoma/compare/v3.86.0...v3.87.0) (2026-12-11)
+
+
+### Features
+
+* **agent:** log MCP server failures and sign-in needs ([1fc7320](https://github.com/asermax/tachikoma/commit/1fc732082c9b535d578e49a666700c996eb6d87b))
+
 # [3.86.0](https://github.com/asermax/tachikoma/compare/v3.85.0...v3.86.0) (2026-12-11)
 
 
