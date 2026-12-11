@@ -266,6 +266,24 @@ export const appendInContextEntry = (
   details?: unknown,
 ): string => session.sessionManager.appendCustomMessageEntry(customType, content, false, details);
 
+/**
+ * Append a hidden custom message that opens a trunk's context — the handoff the trunk before it left
+ * for a restart — and bring the agent's in-memory transcript onto it (`syncTranscriptToLeaf`). The
+ * append advances the leaf, so like every leaf move it ends with the re-sync; call only between
+ * exchanges.
+ */
+export const appendOpeningContext = (
+  session: AgentSession,
+  customType: string,
+  content: string,
+): string => {
+  const entryId = session.sessionManager.appendCustomMessageEntry(customType, content, false);
+
+  syncTranscriptToLeaf(session);
+
+  return entryId;
+};
+
 // Branching a single topic's full conversation into a throwaway file lives on `AgentManager`
 // (`branchFile`/`shadowFork`), NOT here: pi's `createBranchedSession` rewrites the manager it runs
 // on IN PLACE, so it must run on a manager loaded fresh from disk (which needs the sessions dir the

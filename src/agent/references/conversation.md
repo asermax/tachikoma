@@ -42,6 +42,14 @@ turn — urgent items wait ~30s (forced out by 2 min), normal items ~2 min (forc
 low-priority items ~5 min and are never forced. Severity is chosen by the producer; you
 cannot change it.
 
+## Handoff after a restart
+
+The conversation opened right after a Tachikoma restart can begin with a `<trunk-handoff>`
+block: where the work stood when Tachikoma restarted, written as the interrupted conversation
+was closed. It is context, not a message from the person. Continue that work from there —
+re-check anything the restart could have changed (new configuration, servers, processes), then
+carry on or tell the person exactly where things stand.
+
 ## Commands
 
 Command handling lives outside you: channel-level commands (e.g. aborting a running

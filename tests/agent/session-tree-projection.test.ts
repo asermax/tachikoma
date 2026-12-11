@@ -33,9 +33,11 @@ import {
   markReversed,
   openOrCreateTrunk,
   readBoomerangState,
+  TRUNK_HANDOFF,
   TrunkState,
   writeBoomerangState,
 } from "../../src/sessions/trunk.ts";
+
 import { fakeLogger } from "../git/helpers.ts";
 
 /**
@@ -450,6 +452,62 @@ describe("session-tree seam against pi's request projection", () => {
       expect(after.userTexts).toEqual([...before.userTexts, "Back online after a restart."]);
       expect(after.tools).toBe(TOOLS.length);
       expect(await declarationsIn(file)).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it.each(SHAPES)(
+    "opens the trunk after a restart with the handoff ahead of its first turn, and keeps it across a collapse and a reopen (%s)",
+    async (shape) => {
+      const brief = "OPEN THREADS: one read-only check remains.";
+      // What recovery records when a restart closes the previous day's trunk.
+      trunkState.recordHandoff({
+        day: "2026-12-09",
+        restartRequestedAt: "2026-12-10T04:53:40.000Z",
+        text: brief,
+      });
+
+      const trunk = await openTrunk(shape);
+      // Appended before the first turn, with the agent's in-memory transcript brought onto it.
+      expectTranscriptOnLeaf(trunk.session);
+
+      const first = await trunk.ask("did that work?");
+      // The first request after the restart: the system prompt, then the brief, then the turn's
+      // message, and the whole tool set.
+      expect(first.userTexts).toEqual([expect.stringContaining(brief), "did that work?"]);
+      expect(first.userTexts[0]).toMatch(
+        /^<trunk-handoff day="2026-12-09" restarted-at="2026-12-10 04:53 UTC">/,
+      );
+      expect(first.tools).toBe(TOOLS.length);
+
+      // The trunk's first topic collapses beneath the brief: the brief stays, exactly once, ahead of
+      // the summary.
+      await trunk.shift("topic-1");
+      const afterCollapse = await trunk.ask("new topic");
+      expect(afterCollapse.userTexts.filter((text) => text.includes(brief))).toHaveLength(1);
+      expect(afterCollapse.userTexts[0]).toContain(brief);
+      expect(afterCollapse.userTexts.at(-1)).toBe("new topic");
+      expect(afterCollapse.tools).toBe(TOOLS.length);
+
+      const file = trunk.file();
+      trunk.dispose();
+
+      // A same-day reopen carries the same single entry, with the day's one declaration, and a later
+      // collapse is handed only the new topic's turns — never the brief.
+      const reopened = await openTrunk(shape);
+      const afterReopen = await reopened.ask("after a same-day reopen");
+      expect(afterReopen.userTexts.filter((text) => text.includes(brief))).toHaveLength(1);
+      expect(afterReopen.tools).toBe(TOOLS.length);
+      expect(
+        (await fileEntries(file)).filter(
+          (entry) => entry.type === "custom_message" && entry.customType === TRUNK_HANDOFF,
+        ),
+      ).toHaveLength(1);
+      expect(await declarationsIn(file)).toHaveLength(1);
+      const base = readBoomerangState(reopened.session)?.currentTopicBaseId ?? null;
+      const turns = renderBranchTranscript(reopened.session, base);
+      expect(turns).toContain("User: after a same-day reopen");
+      expect(turns).not.toContain(brief);
     },
     20_000,
   );

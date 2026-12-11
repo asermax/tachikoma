@@ -4,6 +4,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 import type { AgentManager } from "../agent/manager.ts";
 import {
+  appendOpeningContext,
   appendState,
   type BranchSummaryDetails,
   enumerateEntries,
@@ -11,7 +12,9 @@ import {
   isOnLeafPath,
   reseatLeaf,
 } from "../agent/session-tree.ts";
+import { renderTrunkHandoff } from "../agent/trunk-handoff.ts";
 import type { KeyValueState } from "../db/state.ts";
+import type { Logger } from "../log.ts";
 import { localIsoDate } from "../util/dates.ts";
 
 /**
@@ -36,6 +39,11 @@ export const COMPLETION_MARKER = "tachikoma-completion-marker";
  * computed at read time from this marker — see {@link effectiveKind}.
  */
 export const REVERSAL = "tachikoma-reversal";
+/**
+ * The hidden message that opens the trunk after a restart: where the work stood when the previous
+ * trunk was closed (see {@link TrunkState.takeHandoff}).
+ */
+export const TRUNK_HANDOFF = "tachikoma-trunk-handoff";
 
 /** Marker `kind`s distinguishing the idempotency markers stored under {@link COMPLETION_MARKER}. */
 const MARKER_KIND = {
@@ -114,16 +122,43 @@ export interface BoomerangState {
   lastAutoDecision: AutoDecision | null;
 }
 
+/**
+ * The trunk a self-initiated restart (`restart_self` / `upgrade_self`) left live, persisted under
+ * `app_state["trunk"]["restart"]` by the coordinator's drain. The next boot's recovery consumes it:
+ * when that trunk closes as an earlier day's trunk there, its live topic is handed to the trunk opened
+ * next ({@link HandoffRecord}).
+ */
+export interface RestartRecord {
+  sessionFile: string;
+  /** ISO instant the restart was requested — the drain that wrote this record. */
+  requestedAt: string;
+}
+
+/** The brief a restarted trunk's close leaves for the trunk opened after it. */
+export interface HandoffRecord {
+  /** Local calendar day of the trunk the brief describes. */
+  day: string;
+  /** ISO instant the restart was requested, as the restart record has it. */
+  restartRequestedAt: string;
+  /** Open threads, decisions and pending actions of that trunk's live topic. */
+  text: string;
+}
+
 const ACTIVE_KEY = "active";
 const UNCLOSED_KEY = "unclosed";
 const LAST_CLOSE_KEY = "lastClose";
+const RESTART_KEY = "restart";
+const HANDOFF_KEY = "handoff";
 
 /**
  * Pointer + unclosed index over `app_state`. Enforces the write-ordering invariant (ADR-014): a trunk
  * is added to `unclosed` BEFORE it becomes `active`, and removed from `unclosed` ONLY after every
  * completion marker is present — so a crash can never lose a trunk from recovery. The namespace also
  * carries the advisory last-close record ({@link TrunkState.recordClose}), which holds no such
- * invariant: losing it can only re-enable one redundant nightly close.
+ * invariant: losing it can only re-enable one redundant nightly close. Two more advisory records join
+ * it across a self-initiated restart: the trunk the restart left live ({@link TrunkState.recordRestart}),
+ * which the next boot's recovery consumes, and the brief that trunk's close leaves for the trunk
+ * opened after it ({@link TrunkState.recordHandoff}). Losing either costs only the handoff.
  */
 export class TrunkState {
   private readonly state: KeyValueState;
@@ -197,6 +232,38 @@ export class TrunkState {
   recordClose(at: string): void {
     this.state.set<string>(LAST_CLOSE_KEY, at);
   }
+
+  /** The trunk the last self-initiated restart left live, or null when the last run stopped another way. */
+  getRestart(): RestartRecord | null {
+    return this.state.get<RestartRecord>(RESTART_KEY);
+  }
+
+  /** Record the trunk a self-initiated restart leaves live, replacing any earlier record. */
+  recordRestart(record: RestartRecord): void {
+    this.state.set<RestartRecord>(RESTART_KEY, record);
+  }
+
+  /** Drop the restart record: the boot it was written for has consumed it. */
+  clearRestart(): void {
+    this.state.delete(RESTART_KEY);
+  }
+
+  /** Record the brief of a restarted trunk's live topic, replacing any earlier one. */
+  recordHandoff(record: HandoffRecord): void {
+    this.state.set<HandoffRecord>(HANDOFF_KEY, record);
+  }
+
+  /**
+   * The recorded brief, and clear it: a brief is delivered once, to the first fresh trunk opened after
+   * it was recorded.
+   */
+  takeHandoff(): HandoffRecord | null {
+    const record = this.state.get<HandoffRecord>(HANDOFF_KEY);
+
+    this.state.delete(HANDOFF_KEY);
+
+    return record;
+  }
 }
 
 /**
@@ -212,6 +279,8 @@ export interface TrunkDeps {
   trunk: TrunkState;
   now: () => Date;
   timezone: string | undefined;
+  /** Receives the handoff's outcome on a fresh trunk; a caller that passes none goes without the lines. */
+  log?: Pick<Logger, "info" | "warn">;
 }
 
 export interface OpenTrunkResult {
@@ -223,7 +292,8 @@ export interface OpenTrunkResult {
 
 /**
  * Open today's trunk or create a fresh one. A same-day reopen puts the leaf back where the live branch
- * left off (`seatLeafOnLiveBranch`).
+ * left off (`seatLeafOnLiveBranch`). A fresh trunk opens with the brief a restart left on record, when
+ * there is one (`attachHandoff`); a reopened trunk never does.
  */
 export const openOrCreateTrunk = async (
   deps: TrunkDeps,
@@ -252,7 +322,31 @@ export const openOrCreateTrunk = async (
     openedAt: deps.now().toISOString(),
   });
 
+  attachHandoff(deps, session);
+
   return { session, day: today, sessionFile, isNew: true };
+};
+
+/**
+ * Open a fresh trunk with the brief a restart left on record, if any. The brief goes in as a hidden
+ * entry at the top of the trunk, and the record is taken whether or not that succeeds: a brief is
+ * delivered once, to the trunk opened right after the restart. A failure is logged and the trunk
+ * opens without one — a missing brief must never keep the conversation from starting.
+ */
+const attachHandoff = (deps: TrunkDeps, session: AgentSession): void => {
+  const handoff = deps.trunk.takeHandoff();
+
+  if (handoff == null) return;
+
+  try {
+    appendOpeningContext(session, TRUNK_HANDOFF, renderTrunkHandoff(handoff, deps.timezone));
+    deps.log?.info({ day: handoff.day, chars: handoff.text.length }, "trunk handoff attached");
+  } catch (error) {
+    deps.log?.warn(
+      { err: error, day: handoff.day },
+      "trunk handoff could not be attached — the trunk opens without one",
+    );
+  }
 };
 
 /**

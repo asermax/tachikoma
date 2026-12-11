@@ -26,6 +26,7 @@ import {
   recordLastAutoDecision,
   setCheckpoint,
   setCurrentTopicBase,
+  TRUNK_HANDOFF,
   TrunkState,
   writeBoomerangState,
 } from "../../src/sessions/trunk.ts";
@@ -125,7 +126,8 @@ const asBranch = (entries: SessionEntry[]): SessionEntry[] =>
 
 // A fake AgentSession whose sessionManager exposes an append-only entries list linked by `parentId`,
 // getEntry, a getBranch() that walks those links, getLeafId, and a branch() that records the re-seated
-// leaf. No LLM/prompt is ever involved.
+// leaf. `appendCustomMessageEntry` lands a hidden message the way pi does (a child of the leaf, which
+// then advances). No LLM/prompt is ever involved.
 const makeSession = (sessionFile: string | undefined, initial: SessionEntry[] = []) => {
   const entries = [...initial];
   let leafId: string | null = entries.length > 0 ? entries[entries.length - 1].id : null;
@@ -143,6 +145,22 @@ const makeSession = (sessionFile: string | undefined, initial: SessionEntry[] = 
       timestamp: "2026-06-15T00:00:00.000Z",
       customType,
       data,
+    } as unknown as SessionEntry);
+    leafId = id;
+    return id;
+  };
+
+  const appendCustomMessage = (customType: string, content: string): string => {
+    customCounter += 1;
+    const id = `m-${customCounter}`;
+    entries.push({
+      type: "custom_message",
+      id,
+      parentId: leafId,
+      timestamp: "2026-06-15T00:00:00.000Z",
+      customType,
+      content,
+      display: false,
     } as unknown as SessionEntry);
     leafId = id;
     return id;
@@ -170,6 +188,7 @@ const makeSession = (sessionFile: string | undefined, initial: SessionEntry[] = 
         leafId = id;
       }),
       appendCustomEntry: appendCustom,
+      appendCustomMessageEntry: vi.fn(appendCustomMessage),
       branchFromId: () => leafId,
     },
     _entries: entries,
@@ -266,6 +285,49 @@ describe("TrunkState pointer + unclosed index", () => {
   });
 });
 
+describe("TrunkState restart + handoff records", () => {
+  it("records a restart, replacing an earlier one, and clears it", () => {
+    const trunk = new TrunkState(makeState());
+
+    // No self-initiated restart left a trunk live.
+    expect(trunk.getRestart()).toBeNull();
+
+    trunk.recordRestart({ sessionFile: "/s/a.jsonl", requestedAt: "2026-06-15T01:53:40.000Z" });
+    expect(trunk.getRestart()).toEqual({
+      sessionFile: "/s/a.jsonl",
+      requestedAt: "2026-06-15T01:53:40.000Z",
+    });
+
+    // Only the latest restart matters to the next boot.
+    const latest = { sessionFile: "/s/b.jsonl", requestedAt: "2026-06-15T09:59:00.000Z" };
+    trunk.recordRestart(latest);
+    expect(trunk.getRestart()).toEqual(latest);
+
+    trunk.clearRestart();
+    expect(trunk.getRestart()).toBeNull();
+
+    // Bookkeeping beside the pointer and the index: neither record touches them.
+    expect(trunk.getActive()).toBeNull();
+    expect(trunk.listUnclosed()).toEqual([]);
+  });
+
+  it("records a handoff once — taking it clears it", () => {
+    const trunk = new TrunkState(makeState());
+    expect(trunk.takeHandoff()).toBeNull();
+
+    const brief = {
+      day: "2026-06-14",
+      restartRequestedAt: "2026-06-15T01:53:40.000Z",
+      text: "One read-only check remains.",
+    };
+    trunk.recordHandoff(brief);
+
+    // A brief is delivered once: the first take returns it and clears the record.
+    expect(trunk.takeHandoff()).toEqual(brief);
+    expect(trunk.takeHandoff()).toBeNull();
+  });
+});
+
 describe("localDay", () => {
   it("computes the day in the injected timezone", () => {
     // 2026-06-15T23:30:00Z is still the 15th in UTC but already the 16th in Tokyo (+09:00).
@@ -340,6 +402,121 @@ describe("openOrCreateTrunk", () => {
 
     expect(open).toHaveBeenCalledWith({});
     expect(result.isNew).toBe(true);
+  });
+
+  it("creates a fresh trunk for an earlier-day trunk a restart left live", async () => {
+    // The restart record is recovery's input, never a reason to reopen the trunk: the trunk opened
+    // after a self-initiated restart is a fresh one.
+    const trunk = new TrunkState(makeState());
+    trunk.promoteToActive({ sessionFile: "/s/old.jsonl", day: "2026-06-14", openedAt: "t" });
+    trunk.recordRestart({ sessionFile: "/s/old.jsonl", requestedAt: "2026-06-15T01:53:40.000Z" });
+
+    const session = makeSession("/s/new.jsonl");
+    const open = vi.fn().mockResolvedValue(session);
+
+    const result = await openOrCreateTrunk(
+      { agent: { open }, trunk, now: () => new Date(), timezone: "UTC" },
+      "2026-06-15",
+    );
+
+    expect(open).toHaveBeenCalledWith({});
+    expect(result.isNew).toBe(true);
+    expect(result.sessionFile).toBe("/s/new.jsonl");
+  });
+
+  it("opens a fresh trunk with the handoff on record, and the next fresh trunk without one", async () => {
+    const trunk = new TrunkState(makeState());
+    trunk.recordHandoff({
+      day: "2026-06-14",
+      restartRequestedAt: "2026-06-15T04:00:00.000Z",
+      text: "One read-only check remains.",
+    });
+    const first = makeSession("/s/first.jsonl");
+    const second = makeSession("/s/second.jsonl");
+    const open = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const deps = { agent: { open }, trunk, now: () => new Date(), timezone: "UTC", log };
+
+    const opened = await openOrCreateTrunk(deps, "2026-06-15");
+
+    // The brief opens the trunk as one hidden entry: the block names the closed trunk's day and the
+    // restart, then carries the brief; the append ends with pi's re-sync.
+    expect(opened.isNew).toBe(true);
+    const appendMessage = first.sessionManager.appendCustomMessageEntry as unknown as ReturnType<
+      typeof vi.fn
+    >;
+    expect(appendMessage).toHaveBeenCalledTimes(1);
+    const [customType, content, display] = appendMessage.mock.calls[0] as [string, string, boolean];
+    expect(customType).toBe(TRUNK_HANDOFF);
+    expect(display).toBe(false);
+    expect(content).toMatch(
+      /^<trunk-handoff day="2026-06-14" restarted-at="2026-06-15 04:00 UTC">\nTachikoma restarted in the middle of the work below[^\n]*Continue it from here[^\n]*\n\nOne read-only check remains\.\n<\/trunk-handoff>$/,
+    );
+    expect(first.refreshContext).toHaveBeenCalledTimes(1);
+    expect(log.info).toHaveBeenCalledWith(
+      { day: "2026-06-14", chars: "One read-only check remains.".length },
+      "trunk handoff attached",
+    );
+
+    // Delivered once: the record is taken, so the next fresh trunk opens without one.
+    trunk.clearActive();
+    await openOrCreateTrunk(deps, "2026-06-15");
+    expect(second.sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it("opens a fresh trunk with no handoff on record, and a reopen appends nothing", async () => {
+    const trunk = new TrunkState(makeState());
+    const session = makeSession("/s/today.jsonl");
+    const open = vi.fn().mockResolvedValue(session);
+    const deps = { agent: { open }, trunk, now: () => new Date(), timezone: "UTC" };
+
+    await openOrCreateTrunk(deps, "2026-06-15");
+    expect(session.sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+
+    // A reopened trunk is not the trunk the restart opened: even with a brief on record, a same-day
+    // reopen appends nothing and leaves the record for the next fresh trunk.
+    const brief = {
+      day: "2026-06-14",
+      restartRequestedAt: "2026-06-15T04:00:00.000Z",
+      text: "One read-only check remains.",
+    };
+    trunk.recordHandoff(brief);
+
+    const reopened = await openOrCreateTrunk(deps, "2026-06-15");
+    expect(reopened.isNew).toBe(false);
+    expect(session.sessionManager.appendCustomMessageEntry).not.toHaveBeenCalled();
+    expect(trunk.takeHandoff()).toEqual(brief);
+  });
+
+  it("a failing handoff append is logged, the record is taken and the trunk still opens", async () => {
+    const trunk = new TrunkState(makeState());
+    trunk.recordHandoff({
+      day: "2026-06-14",
+      restartRequestedAt: "2026-06-15T04:00:00.000Z",
+      text: "One read-only check remains.",
+    });
+    const session = makeSession("/s/new.jsonl");
+    session.sessionManager.appendCustomMessageEntry = vi.fn(() => {
+      throw new Error("disk full");
+    });
+    const open = vi.fn().mockResolvedValue(session);
+    const log = { info: vi.fn(), warn: vi.fn() };
+
+    const opened = await openOrCreateTrunk(
+      { agent: { open }, trunk, now: () => new Date(), timezone: "UTC", log },
+      "2026-06-15",
+    );
+
+    // The trunk opens regardless; the brief is gone for good, and the failure is visible.
+    expect(opened.isNew).toBe(true);
+    expect(trunk.getActive()?.sessionFile).toBe("/s/new.jsonl");
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0]?.[1]).toBe(
+      "trunk handoff could not be attached — the trunk opens without one",
+    );
+    expect(trunk.takeHandoff()).toBeNull();
+    expect(session.refreshContext).not.toHaveBeenCalled();
   });
 
   it("same-day reopen keeps the leaf where the live branch left off", async () => {
