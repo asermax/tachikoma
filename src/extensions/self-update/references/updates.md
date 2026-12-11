@@ -9,6 +9,8 @@ In-app upgrades of Tachikoma itself. Owned by the self-update extension.
    never need to poll.
 2. `upgrade_self` installs the latest version using `installCommand` and re-execs — but
    only after the current exchange completes, so your in-flight response is fully delivered.
+   Notifications queued at that point are handled in one final turn first, so you may see one
+   more turn after the one that called the tool.
 3. On the next boot, an in-progress upgrade marker is reconciled: success is announced with
    a "back online" notification; a failed upgrade is rolled back automatically.
 

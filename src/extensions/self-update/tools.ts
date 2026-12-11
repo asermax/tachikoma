@@ -40,7 +40,7 @@ export const createUpgradeToolFactory =
       promptSnippet: "Upgrade Tachikoma to the latest version (restarts after this exchange)",
       promptGuidelines: [
         "Only call upgrade_self when the user explicitly asks to update/upgrade Tachikoma.",
-        "The restart is deferred until after this exchange, so you will see a tool result — tell the user the upgrade is starting, then finish your turn; the process restarts once the exchange completes.",
+        "The restart is deferred until after this exchange, so you will see a tool result — tell the user the upgrade is starting, then finish your turn; the process restarts once the exchange completes, after any queued notifications are handled in one final turn.",
       ],
       parameters: UpgradeSelfParams,
       async execute() {
@@ -87,7 +87,7 @@ export const createRestartToolFactory =
         "Restart Tachikoma in place to pick up config/state changes (restarts after this exchange, no upgrade)",
       promptGuidelines: [
         "Only call restart_self when the user explicitly asks to restart Tachikoma without upgrading (e.g. to apply config or state changes).",
-        "The restart is deferred until after this exchange, so you will see a tool result — tell the user the restart is starting, then finish your turn; the process restarts once the exchange completes.",
+        "The restart is deferred until after this exchange, so you will see a tool result — tell the user the restart is starting, then finish your turn; the process restarts once the exchange completes, after any queued notifications are handled in one final turn.",
       ],
       parameters: RestartSelfParams,
       async execute() {
