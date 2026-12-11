@@ -215,81 +215,30 @@ describe("Coordinator.recoverStaleTrunks", () => {
     expect(closed).toEqual([]);
     expect(trunkState.getActive()?.sessionFile).toBe(file);
     // The record was written for this boot alone: consumed here, so it can never hand a brief on later.
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
   });
 
-  it("drops a restart record that no longer names the active pointer's surviving file", async () => {
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    const now = () => new Date("2026-06-15T10:00:00Z");
-
-    // A record naming another trunk: the stale trunk closes as any other.
-    const regs = createRegistrations();
-    const closed: (string | null)[] = [];
-    regs.postProcessors.push({
-      name: "extract",
-      process: async (ctx) => void closed.push(ctx.transcriptPath),
-    });
-    const first = makeCoordinator(db, createAgent(), regs, now);
-    first.trunkState.promoteToActive({
-      sessionFile: file,
-      day: dayOf("2026-06-14T10:00:00Z"),
-      openedAt: "2026-06-14T10:00:00Z",
-    });
-    first.trunkState.recordRestart({
-      sessionFile: join(dir, "elsewhere.jsonl"),
-      requestedAt: "2026-06-15T09:59:00Z",
-    });
-
-    await first.coordinator.recoverStaleTrunks();
-
-    expect(closed).toEqual([file]);
-    expect(first.trunkState.getRestart()).toBeNull();
-
-    // A record naming the pointer's trunk whose file is gone: nothing to close, and the record goes.
+  it("drops a restart record whose trunk file has vanished", async () => {
     const gone = join(dir, "vanished.jsonl");
-    const second = makeCoordinator(db, createAgent(), createRegistrations(), now);
-    second.trunkState.promoteToActive({
+    const now = () => new Date("2026-06-15T10:00:00Z");
+    const { coordinator, trunkState } = makeCoordinator(
+      db,
+      createAgent(),
+      createRegistrations(),
+      now,
+    );
+    trunkState.promoteToActive({
       sessionFile: gone,
       day: dayOf("2026-06-14T10:00:00Z"),
       openedAt: "2026-06-14T10:00:00Z",
     });
-    second.trunkState.recordRestart({ sessionFile: gone, requestedAt: "2026-06-15T09:59:00Z" });
-
-    await second.coordinator.recoverStaleTrunks();
-
-    expect(second.trunkState.listUnclosed()).toEqual([]);
-    expect(second.trunkState.getActive()).toBeNull();
-    expect(second.trunkState.getRestart()).toBeNull();
-  });
-
-  it("consumes the restart record after closing the trunk it names", async () => {
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-
-    const regs = createRegistrations();
-    const closed: (string | null)[] = [];
-    regs.postProcessors.push({
-      name: "extract",
-      process: async (ctx) => void closed.push(ctx.transcriptPath),
-    });
-
-    const now = () => new Date("2026-06-15T10:00:00Z");
-    const { coordinator, trunkState } = makeCoordinator(db, createAgent(), regs, now);
-    trunkState.promoteToActive({
-      sessionFile: file,
-      day: dayOf("2026-06-14T10:00:00Z"),
-      openedAt: "2026-06-14T10:00:00Z",
-    });
-    trunkState.recordRestart({ sessionFile: file, requestedAt: "2026-06-15T09:59:00Z" });
+    trunkState.recordRestart({ sessionFile: gone, requestedAt: "2026-06-15T09:59:00Z" });
 
     await coordinator.recoverStaleTrunks();
 
-    // Closed and retired as any earlier-day trunk; the record went with it.
-    expect(closed).toEqual([file]);
     expect(trunkState.listUnclosed()).toEqual([]);
     expect(trunkState.getActive()).toBeNull();
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
   });
 
   it("runs registered post-processors only over branches lacking a marker (idempotent close)", async () => {

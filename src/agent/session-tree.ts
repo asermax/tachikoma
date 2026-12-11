@@ -277,7 +277,7 @@ export const appendOpeningContext = (
   customType: string,
   content: string,
 ): string => {
-  const entryId = session.sessionManager.appendCustomMessageEntry(customType, content, false);
+  const entryId = appendInContextEntry(session, customType, content);
 
   syncTranscriptToLeaf(session);
 

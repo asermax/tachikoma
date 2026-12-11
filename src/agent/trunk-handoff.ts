@@ -1,4 +1,7 @@
+import type { Logger } from "../log.ts";
+import type { HandoffRecord } from "../sessions/trunk.ts";
 import { formatTimestamp } from "../util/dates.ts";
+import type { SideRunner } from "./side-run.ts";
 
 /**
  * The brief a trunk writes for the trunk opened after it when a self-initiated restart closes it
@@ -19,22 +22,66 @@ export const HANDOFF_SYSTEM = [
   "Output only the handoff, no preamble.",
 ].join("\n");
 
-/** What the rendered block needs from a handoff record. */
-interface HandoffText {
+export interface TrunkHandoffDeps {
+  side: Pick<SideRunner, "complete">;
+  log: Logger;
+}
+
+export interface TrunkHandoffArgs {
+  sessionFile: string;
   /** Local calendar day of the trunk the brief describes. */
   day: string;
+  /** Rendered turns of the live topic being handed on. */
+  turns: string;
   /** ISO instant the restart was requested. */
   restartRequestedAt: string;
-  /** The brief itself. */
-  text: string;
 }
+
+/**
+ * Generate the brief the trunk opened after a restart starts with, from the live topic's own turns.
+ * Returns `null` on failure or a blank answer (both logged at `warn` per DES-004) and never throws,
+ * so a missing brief leaves the close clean and the next trunk starts without one.
+ */
+export const generateTrunkHandoff = async (
+  deps: TrunkHandoffDeps,
+  args: TrunkHandoffArgs,
+): Promise<HandoffRecord | null> => {
+  try {
+    const text = (
+      await deps.side.complete({ tier: "processor", system: HANDOFF_SYSTEM, user: args.turns })
+    ).trim();
+
+    if (text === "") {
+      deps.log.warn(
+        { sessionFile: args.sessionFile, day: args.day },
+        "trunk handoff came back blank — the next trunk starts without one",
+      );
+      return null;
+    }
+
+    return {
+      day: args.day,
+      restartRequestedAt: args.restartRequestedAt,
+      text,
+    };
+  } catch (error) {
+    deps.log.warn(
+      { err: error, sessionFile: args.sessionFile, day: args.day },
+      "trunk handoff failed — the next trunk starts without one",
+    );
+    return null;
+  }
+};
 
 /**
  * The brief as the trunk opened after the restart sees it: a `<trunk-handoff>` block that says when
  * the restart happened and that the work is there to be continued. The restart instant is rendered in
  * the configured timezone; a value that is not a date is shown as recorded.
  */
-export const renderTrunkHandoff = (handoff: HandoffText, timezone: string | undefined): string => {
+export const renderTrunkHandoff = (
+  handoff: HandoffRecord,
+  timezone: string | undefined,
+): string => {
   const requestedAt = new Date(handoff.restartRequestedAt);
   const restartedAt = Number.isNaN(requestedAt.getTime())
     ? handoff.restartRequestedAt

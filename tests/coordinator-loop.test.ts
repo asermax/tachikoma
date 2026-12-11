@@ -774,7 +774,7 @@ describe("Coordinator.run shutdown sequence", () => {
     expect(shutdownStatus).toHaveBeenCalledWith("Wrapping up the conversation…");
     expect(shutdownStatus).toHaveBeenCalledWith("Done");
     // Nor does it ask the successor to hand work on: only a restart writes that record.
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
     // The persisted trunk pointer survives shutdown with no close pipeline, while the in-memory
     // session is torn down via disposeSession so per-session MCP subprocesses do not orphan.
     expect(ppCalls).toEqual([]);
@@ -1909,7 +1909,7 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
     await loop;
 
     // The drain records the trunk the restart leaves live, for the successor's recovery to consume.
-    expect(trunkState.getRestart()).toEqual({
+    expect(trunkState.takeRestart()).toEqual({
       sessionFile: "/tmp/live.jsonl",
       requestedAt: "2026-12-10T01:53:40.000Z",
     });
@@ -1935,7 +1935,7 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
     await loop;
 
     // Nothing was under way, so there is nothing to hand on; the restart itself still goes ahead.
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
     expect(coordinator.consumeRestartRequest()).toBe(restart);
   });
 

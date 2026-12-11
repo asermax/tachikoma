@@ -219,19 +219,18 @@ const REQUESTED_AT = "2026-06-15T01:53:40.000Z";
 const LIVE_TOPIC = "User: one last thing\n\nAssistant: sure thing";
 
 /**
- * Answer the collapse with a summary and the handoff with `brief` — or make the handoff throw when
- * given an `Error`. Both calls go through the one mocked `completeSimple`; the system prompt tells
- * them apart.
+ * Answer the collapse with `summary` and the handoff with `brief` — throwing when either is an
+ * `Error`. Both calls go through the one mocked `completeSimple`; the system prompt tells them apart.
  */
-const answerCompletions = (brief: string | Error = BRIEF): void => {
+const answerCompletions = (
+  brief: string | Error = BRIEF,
+  summary: string | Error = "summary",
+): void => {
   completeSimpleMock.mockImplementation(
     async (_model: unknown, context: { systemPrompt?: string }) => {
-      if (context.systemPrompt === HANDOFF_SYSTEM) {
-        if (brief instanceof Error) throw brief;
-        return assistantResult(brief);
-      }
-
-      return assistantResult("summary");
+      const answer = context.systemPrompt === HANDOFF_SYSTEM ? brief : summary;
+      if (answer instanceof Error) throw answer;
+      return assistantResult(answer);
     },
   );
 };
@@ -240,24 +239,16 @@ const answerCompletions = (brief: string | Error = BRIEF): void => {
 const turnsOf = (call: unknown[]): unknown =>
   (call[1] as { messages: { content: { text: string }[] }[] }).messages[0]?.content[0]?.text;
 
-/** The handoff call among the completions so far, if any. */
-const handoffCall = (): unknown[] | undefined =>
-  completeSimpleMock.mock.calls.find(
-    (call) => (call[1] as { systemPrompt?: string }).systemPrompt === HANDOFF_SYSTEM,
-  );
-
 /** Whether an exchange is in flight (the coordinator's private flag, read for a wait). */
 const exchanging = (coordinator: Coordinator): boolean =>
   (coordinator as unknown as { exchanging: boolean }).exchanging;
 
 /**
  * Run one message through the loop — the first turn after a boot — with `afterExchange` run once it
- * has completed and before the loop stops. The trunk's session is read through a getter: the loop
- * creates it while the turn runs.
+ * has completed and before the loop stops.
  */
 const firstTurn = async (
   coordinator: Coordinator,
-  session: () => AgentSession,
   afterExchange?: () => Promise<void>,
 ): Promise<void> => {
   coordinator.attachChannel({
@@ -283,8 +274,13 @@ const firstTurn = async (
   };
   coordinator.submit(message);
 
-  await vi.waitFor(() => expect(session().prompt).toHaveBeenCalledTimes(1));
-  await vi.waitFor(() => expect(exchanging(coordinator)).toBe(false));
+  await vi.waitFor(
+    () => {
+      expect(coordinator.activeTrunkSession()?.prompt).toHaveBeenCalledTimes(1);
+      expect(exchanging(coordinator)).toBe(false);
+    },
+    { interval: 1 },
+  );
   await afterExchange?.();
 
   controller.abort();
@@ -475,16 +471,40 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     trunkState.recordRestart({ sessionFile: record, requestedAt: REQUESTED_AT });
   };
 
-  it("records a handoff when the trunk a restart left live closes at startup", async () => {
-    answerCompletions();
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState, log } = makeCoordinator(db, agent);
+  /** Assert that only the collapse completion ran and no handoff was requested or recorded. */
+  const expectNoHandoff = (trunkState: TrunkState): void => {
+    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+    expect(
+      completeSimpleMock.mock.calls.find(
+        (call) => (call[1] as { systemPrompt?: string }).systemPrompt === HANDOFF_SYSTEM,
+      ),
+    ).toBeUndefined();
+    expect(trunkState.takeHandoff()).toBeNull();
+  };
 
+  /**
+   * Set up yesterday's restarted trunk, run `recoverStaleTrunks()`, and return the handles for
+   * assertions (and any follow-up `firstTurn`).
+   */
+  const recoverRestarted = async (options?: {
+    entries?: SessionEntry[];
+    brief?: string | Error;
+    summary?: string | Error;
+    record?: string;
+    regs?: Registrations;
+  }) => {
+    answerCompletions(options?.brief, options?.summary);
+    const { agent, getSession } = createAgent(options?.entries ?? LIVE);
+    const { coordinator, trunkState, log } = makeCoordinator(db, agent, options?.regs);
     const file = join(dir, "yesterday.jsonl");
     await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
+    restartedTrunk(trunkState, file, options?.record ?? file);
     await coordinator.recoverStaleTrunks();
+    return { coordinator, trunkState, log, getSession, file };
+  };
+
+  it("records a handoff when the trunk a restart left live closes at startup", async () => {
+    const { trunkState, log, getSession, file } = await recoverRestarted();
 
     // Closed exactly as any earlier-day trunk: collapsed, post-processed, retired under its own day,
     // with the pointer and the restart record cleared.
@@ -492,7 +512,7 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     expect(trunkState.listUnclosed()).toEqual([]);
     expect(trunkState.getActive()).toBeNull();
     expect(trunkState.getLastCloseAt()).toBe("2026-06-15T10:00:00.000Z");
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
 
     // The brief is on record for the trunk opened next, dated by the trunk and by the restart.
     expect(trunkState.takeHandoff()).toEqual({
@@ -507,22 +527,14 @@ describe("Coordinator trunk close — handoff after a restart", () => {
   });
 
   it("records no handoff when the restart record names another trunk", async () => {
-    answerCompletions();
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState } = makeCoordinator(db, agent);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file, join(dir, "elsewhere.jsonl"));
-
-    await coordinator.recoverStaleTrunks();
+    const { trunkState, getSession, file } = await recoverRestarted({
+      record: join(dir, "elsewhere.jsonl"),
+    });
 
     // A live topic, but no restart on record for THIS trunk: the collapse alone runs.
     expect(getSession(file)?.branchCalls).toHaveLength(1);
-    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-    expect(handoffCall()).toBeUndefined();
-    expect(trunkState.takeHandoff()).toBeNull();
-    expect(trunkState.getRestart()).toBeNull();
+    expectNoHandoff(trunkState);
+    expect(trunkState.takeRestart()).toBeNull();
   });
 
   it("records no handoff for another stale trunk closed beside the restarted one", async () => {
@@ -551,9 +563,7 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     // it had nothing under way.
     expect(withTopic.getSession(other)?.branchCalls).toHaveLength(1);
     expect(trunkState.listUnclosed()).toEqual([]);
-    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-    expect(handoffCall()).toBeUndefined();
-    expect(trunkState.takeHandoff()).toBeNull();
+    expectNoHandoff(trunkState);
   });
 
   it("records no handoff at a recovery that follows no restart", async () => {
@@ -568,26 +578,18 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     await coordinator.recoverStaleTrunks();
 
     expect(getSession(file)?.branchCalls).toHaveLength(1);
-    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-    expect(handoffCall()).toBeUndefined();
-    expect(trunkState.takeHandoff()).toBeNull();
+    expectNoHandoff(trunkState);
   });
 
   it("records no handoff at the nightly close", async () => {
     answerCompletions();
-    const { agent, getSession } = createAgent(LIVE);
+    const { agent } = createAgent(LIVE);
     const { coordinator, trunkState } = makeCoordinator(db, agent);
 
-    await firstTurn(
-      coordinator,
-      () => getSession(NEXT_FILE)?.session as AgentSession,
-      () => coordinator.closeTrunkIfDue(),
-    );
+    await firstTurn(coordinator, () => coordinator.closeTrunkIfDue());
 
     // The live topic collapsed for extraction; nothing was handed on.
-    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-    expect(handoffCall()).toBeUndefined();
-    expect(trunkState.takeHandoff()).toBeNull();
+    expectNoHandoff(trunkState);
     expect(trunkState.getActive()).toBeNull();
   });
 
@@ -605,18 +607,15 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     });
 
     // The first message of a later day: the backstop closes yesterday's trunk, then today's opens.
-    await firstTurn(coordinator, () => getSession(NEXT_FILE)?.session as AgentSession);
+    await firstTurn(coordinator);
 
     expect(getSession(file)?.branchCalls).toHaveLength(1);
-    expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-    expect(handoffCall()).toBeUndefined();
+    expectNoHandoff(trunkState);
     expect(trunkState.getActive()?.sessionFile).toBe(NEXT_FILE);
-    expect(trunkState.takeHandoff()).toBeNull();
     expect(getSession(NEXT_FILE)?.handoffs).toEqual([]);
   });
 
   it("records no handoff when the restarted trunk's live topic is empty", async () => {
-    answerCompletions();
     let ran = false;
     const regs = createRegistrations();
     regs.postProcessors.push({
@@ -627,14 +626,10 @@ describe("Coordinator trunk close — handoff after a restart", () => {
       },
     });
     // Only a user turn: nothing was under way to hand on.
-    const { agent, getSession } = createAgent([message("u1", "user", "hello?")]);
-    const { coordinator, trunkState } = makeCoordinator(db, agent, regs);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
-    await coordinator.recoverStaleTrunks();
+    const { trunkState, getSession, file } = await recoverRestarted({
+      entries: [message("u1", "user", "hello?")],
+      regs,
+    });
 
     expect(getSession(file)?.branchCalls).toHaveLength(0);
     expect(completeSimpleMock).not.toHaveBeenCalled();
@@ -645,15 +640,9 @@ describe("Coordinator trunk close — handoff after a restart", () => {
   });
 
   it("a failed handoff call leaves the close clean and records nothing", async () => {
-    answerCompletions(new Error("model down"));
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState, log } = makeCoordinator(db, agent);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
-    await coordinator.recoverStaleTrunks();
+    const { trunkState, log, getSession, file } = await recoverRestarted({
+      brief: new Error("model down"),
+    });
 
     // The close is the collapse's alone: clean, retired, recorded as the day's close.
     expect(getSession(file)?.branchCalls).toHaveLength(1);
@@ -667,15 +656,7 @@ describe("Coordinator trunk close — handoff after a restart", () => {
   });
 
   it("a blank handoff records nothing", async () => {
-    answerCompletions("   ");
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState, log } = makeCoordinator(db, agent);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
-    await coordinator.recoverStaleTrunks();
+    const { trunkState, log, getSession, file } = await recoverRestarted({ brief: "   " });
 
     expect(getSession(file)?.branchCalls).toHaveLength(1);
     expect(trunkState.listUnclosed()).toEqual([]);
@@ -688,20 +669,9 @@ describe("Coordinator trunk close — handoff after a restart", () => {
 
   it("a failed collapse at a restart close leaves the trunk unclosed and a recorded brief is still delivered", async () => {
     // The collapse's summary call fails; the handoff's succeeds.
-    completeSimpleMock.mockImplementation(
-      async (_model: unknown, context: { systemPrompt?: string }) => {
-        if (context.systemPrompt === HANDOFF_SYSTEM) return assistantResult(BRIEF);
-        throw new Error("model down");
-      },
-    );
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState } = makeCoordinator(db, agent);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
-    await coordinator.recoverStaleTrunks();
+    const { coordinator, trunkState, getSession, file } = await recoverRestarted({
+      summary: new Error("model down"),
+    });
 
     // The close is abandoned as for any failed collapse: the trunk stays unclosed for a retry, no
     // close is recorded, and the pointer and the restart record are consumed all the same.
@@ -709,25 +679,17 @@ describe("Coordinator trunk close — handoff after a restart", () => {
     expect(trunkState.listUnclosed()).toEqual([file]);
     expect(trunkState.getLastCloseAt()).toBeNull();
     expect(trunkState.getActive()).toBeNull();
-    expect(trunkState.getRestart()).toBeNull();
+    expect(trunkState.takeRestart()).toBeNull();
 
     // The brief was recorded before the outcome was known, and the trunk opened next carries it.
-    await firstTurn(coordinator, () => getSession(NEXT_FILE)?.session as AgentSession);
+    await firstTurn(coordinator);
     expect(getSession(NEXT_FILE)?.handoffs).toEqual([
       { customType: TRUNK_HANDOFF, content: expect.stringContaining(BRIEF), display: false },
     ]);
   });
 
   it("hands the collapse and the handoff the same live-branch turns", async () => {
-    answerCompletions();
-    const { agent } = createAgent(LIVE);
-    const { coordinator, trunkState } = makeCoordinator(db, agent);
-
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-
-    await coordinator.recoverStaleTrunks();
+    await recoverRestarted();
 
     const turns = completeSimpleMock.mock.calls.map((call) => ({
       prompt: (call[1] as { systemPrompt?: string }).systemPrompt,
@@ -741,16 +703,9 @@ describe("Coordinator trunk close — handoff after a restart", () => {
   });
 
   it("the first trunk after a restart carries the brief", async () => {
-    answerCompletions();
-    const { agent, getSession } = createAgent(LIVE);
-    const { coordinator, trunkState, log } = makeCoordinator(db, agent);
+    const { coordinator, trunkState, log, getSession } = await recoverRestarted();
 
-    const file = join(dir, "yesterday.jsonl");
-    await writeFile(file, "");
-    restartedTrunk(trunkState, file);
-    await coordinator.recoverStaleTrunks();
-
-    await firstTurn(coordinator, () => getSession(NEXT_FILE)?.session as AgentSession);
+    await firstTurn(coordinator);
     const next = getSession(NEXT_FILE);
 
     // The trunk opened first after the restart opens with the brief as one hidden entry, and the

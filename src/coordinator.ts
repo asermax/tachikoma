@@ -8,7 +8,7 @@ import { disposeSession, disposeSessionQuietly } from "./agent/dispose.ts";
 import type { AgentManager } from "./agent/manager.ts";
 import { branchEntriesSinceBase, sessionCreatedAt } from "./agent/session-tree.ts";
 import { SideRunner } from "./agent/side-run.ts";
-import { HANDOFF_SYSTEM } from "./agent/trunk-handoff.ts";
+import { generateTrunkHandoff } from "./agent/trunk-handoff.ts";
 import { buildDigest } from "./channels/delivery-digest.ts";
 import { compareQueued, evaluate, type QueuedItem } from "./channels/delivery-queue.ts";
 import type { Channel, Delivery } from "./channels/types.ts";
@@ -33,15 +33,6 @@ interface ActiveTrunk {
   session: AgentSession;
   day: string;
   sessionFile: string;
-}
-
-/**
- * What a trunk close hands on. `restart` is the self-initiated restart that is closing the trunk:
- * its live topic then also becomes the brief the trunk opened after the restart starts with, beside
- * the summary the close always writes.
- */
-interface TrunkCloseOptions {
-  restart?: RestartRecord;
 }
 
 /**
@@ -803,14 +794,10 @@ export class Coordinator {
    * The lifecycle status flags wrap the whole body (cleared in `finally` so a throw can't leave
    * `status()` misrouted): the live-branch collapse emits a status line too, and on a lifecycle close it
    * must land on the dedicated lifecycle message rather than the reclaimable lead-in.
-   *
-   * `options.restart` names the self-initiated restart that is closing the trunk, when it is one: the
-   * live branch's turns then also become the brief the trunk opened after the restart starts with.
    */
   private async closeTrunkSession(
     trunk: ActiveTrunk,
     visibility: TrunkCloseVisibility,
-    options: TrunkCloseOptions = {},
   ): Promise<void> {
     if (visibility === "lifecycle") {
       this.lifecycleActive = true;
@@ -824,7 +811,7 @@ export class Coordinator {
       // the just-collapsed branch is included in the extraction set. A failed collapse aborts the close
       // (failures = 1) so the trunk stays unclosed and retries; the collapse is idempotent, so a retry
       // that already collapsed the branch skips it (see `collapseLiveBranchForClose`).
-      const collapseOk = await this.collapseLiveBranchForClose(trunk, options);
+      const collapseOk = await this.collapseLiveBranchForClose(trunk);
 
       await disposeSession(trunk.session);
 
@@ -879,15 +866,8 @@ export class Coordinator {
    * idempotent (after a collapse the leaf is re-seated onto the new summary, so the guard reads false on
    * a retry). Returns false only when the collapse itself failed, so the caller can abort the close and
    * retry rather than retire a trunk whose final conversation was never extracted.
-   *
-   * When `options.restart` names the restart closing the trunk, the live branch's turns also become the
-   * brief the trunk opened after the restart starts with (`writeTrunkHandoff`), beside the collapse.
-   * Whether that succeeds never changes what this returns: a brief is passed on, a close is not.
    */
-  private async collapseLiveBranchForClose(
-    trunk: ActiveTrunk,
-    options: TrunkCloseOptions = {},
-  ): Promise<boolean> {
+  private async collapseLiveBranchForClose(trunk: ActiveTrunk): Promise<boolean> {
     const { currentBaseId, liveBranchId, hasAssistantTurnSinceBase } = this.trunkBranchState(trunk);
 
     if (!hasAssistantTurnSinceBase) {
@@ -898,63 +878,41 @@ export class Coordinator {
 
     this.status("Closing the current topic…");
 
-    // Rendered before either call starts: the collapse re-seats the leaf on its summary, so a render
-    // taken afterwards would read the new, empty live branch. The collapse takes its own copy of the
-    // same text, synchronously before its first await.
-    const turns = renderBranchTranscript(trunk.session, currentBaseId);
-
-    const [result] = await Promise.all([
-      collapseLiveTopicBranch(
-        { side: this.side, log: this.log },
-        {
-          session: trunk.session,
-          currentBaseId,
-          branchId: liveBranchId,
-          reason: "trunk close",
-        },
-      ),
-      options.restart != null ? this.writeTrunkHandoff(trunk, turns, options.restart) : undefined,
-    ]);
+    const result = await collapseLiveTopicBranch(
+      { side: this.side, log: this.log },
+      {
+        session: trunk.session,
+        currentBaseId,
+        branchId: liveBranchId,
+        reason: "trunk close",
+      },
+    );
 
     return result != null;
   }
 
   /**
-   * Write the brief the trunk opened after a restart starts with, from the live topic's own turns, and
-   * record it for the trunk opened next. Never throws, so the close's outcome stays the collapse's
-   * alone. A brief that fails or comes back blank leaves the next trunk without one — a degradation
-   * the user sees, so both are logged at `warn` (DES-004).
+   * Generate and record the brief the trunk opened after a restart starts with, from the live topic's
+   * own turns. Never throws: `generateTrunkHandoff` logs and returns `null` on a failed or blank brief.
    */
   private async writeTrunkHandoff(
     trunk: ActiveTrunk,
     turns: string,
     restart: RestartRecord,
   ): Promise<void> {
-    try {
-      const text = (
-        await this.side.complete({ tier: "processor", system: HANDOFF_SYSTEM, user: turns })
-      ).trim();
-
-      if (text === "") {
-        this.log.warn(
-          { sessionFile: trunk.sessionFile, day: trunk.day },
-          "trunk handoff came back blank — the next trunk starts without one",
-        );
-        return;
-      }
-
-      this.trunkState.recordHandoff({
+    const handoff = await generateTrunkHandoff(
+      { side: this.side, log: this.log },
+      {
+        sessionFile: trunk.sessionFile,
         day: trunk.day,
+        turns,
         restartRequestedAt: restart.requestedAt,
-        text,
-      });
-      this.log.info({ day: trunk.day, chars: text.length }, "trunk handoff recorded");
-    } catch (error) {
-      this.log.warn(
-        { err: error, sessionFile: trunk.sessionFile, day: trunk.day },
-        "trunk handoff failed — the next trunk starts without one",
-      );
-    }
+      },
+    );
+    if (handoff == null) return;
+
+    this.trunkState.recordHandoff(handoff);
+    this.log.info({ day: handoff.day, chars: handoff.text.length }, "trunk handoff recorded");
   }
 
   /**
@@ -965,21 +923,16 @@ export class Coordinator {
    *
    * The trunk a self-initiated restart left live (`TrunkState.recordRestart`) closes like any other
    * earlier-day trunk, but hands its live topic to the trunk opened next. The restart record was
-   * written for this boot alone and is consumed here, whether or not it named a trunk.
+   * written for this boot alone and is consumed up front, whether or not it names a trunk.
    */
   async recoverStaleTrunks(): Promise<void> {
     const today = localDay(this.now, this.timezone);
     const pointer = this.trunkState.getActive();
 
-    // Honoured only while the record still names the active pointer's surviving file: a restart whose
-    // trunk is gone, or that was superseded, has nothing to hand on.
-    const record = this.trunkState.getRestart();
-    const restart =
-      pointer != null &&
-      existsSync(pointer.sessionFile) &&
-      record?.sessionFile === pointer.sessionFile
-        ? record
-        : null;
+    // Written for this boot alone: consume it up front, and honour it only while it still names the
+    // active pointer's trunk (missing files are skipped in the loop below).
+    const record = this.trunkState.takeRestart();
+    const restart = pointer != null && record?.sessionFile === pointer.sessionFile ? record : null;
 
     const files = new Set(this.trunkState.listUnclosed());
     const pointerDay = new Map<string, string>();
@@ -1012,25 +965,35 @@ export class Coordinator {
 
       this.log.info({ sessionFile: file, day }, "recovering stale trunk");
 
-      // Only the trunk the restart left live hands its topic on; any other stale trunk closed beside
-      // it closes as usual.
-      const handingOn = restart?.sessionFile === file ? restart : undefined;
+      const trunk: ActiveTrunk = { session, day, sessionFile: file };
 
-      if (handingOn != null) {
+      // Only the trunk the restart left live hands its topic on; any other stale trunk closed beside
+      // it closes as usual. Capture the live topic synchronously before `closeTrunkSession` collapses
+      // the branch and disposes the session, then run the handoff concurrently with the close.
+      let handoff: Promise<void> | undefined;
+      if (restart?.sessionFile === file) {
         this.log.info(
           { sessionFile: file, day },
           "closing the trunk a restart left live — handing its live topic to the next trunk",
         );
+        const { currentBaseId, hasAssistantTurnSinceBase } = this.trunkBranchState(trunk);
+        if (hasAssistantTurnSinceBase) {
+          handoff = this.writeTrunkHandoff(
+            trunk,
+            renderBranchTranscript(session, currentBaseId),
+            restart,
+          );
+        }
       }
 
       // Recovered at startup (no channel yet): the lifecycle status is buffered and flushed when the
       // channel attaches, so the user still sees each recovered trunk's close.
-      await this.closeTrunkSession({ session, day, sessionFile: file }, "lifecycle", {
-        restart: handingOn,
-      });
+      if (handoff != null) {
+        await Promise.all([this.closeTrunkSession(trunk, "lifecycle"), handoff]);
+      } else {
+        await this.closeTrunkSession(trunk, "lifecycle");
+      }
     }
-
-    this.trunkState.clearRestart();
 
     if (pointer != null && pointer.day < today) this.trunkState.clearActive();
   }

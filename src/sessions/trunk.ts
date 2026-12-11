@@ -233,19 +233,17 @@ export class TrunkState {
     this.state.set<string>(LAST_CLOSE_KEY, at);
   }
 
-  /** The trunk the last self-initiated restart left live, or null when the last run stopped another way. */
-  getRestart(): RestartRecord | null {
-    return this.state.get<RestartRecord>(RESTART_KEY);
+  /**
+   * The trunk the last self-initiated restart left live, and clear it: a restart record is consumed
+   * once, by the boot that follows the restart.
+   */
+  takeRestart(): RestartRecord | null {
+    return this.take<RestartRecord>(RESTART_KEY);
   }
 
   /** Record the trunk a self-initiated restart leaves live, replacing any earlier record. */
   recordRestart(record: RestartRecord): void {
     this.state.set<RestartRecord>(RESTART_KEY, record);
-  }
-
-  /** Drop the restart record: the boot it was written for has consumed it. */
-  clearRestart(): void {
-    this.state.delete(RESTART_KEY);
   }
 
   /** Record the brief of a restarted trunk's live topic, replacing any earlier one. */
@@ -258,9 +256,14 @@ export class TrunkState {
    * it was recorded.
    */
   takeHandoff(): HandoffRecord | null {
-    const record = this.state.get<HandoffRecord>(HANDOFF_KEY);
+    return this.take<HandoffRecord>(HANDOFF_KEY);
+  }
 
-    this.state.delete(HANDOFF_KEY);
+  private take<T>(key: string): T | null {
+    const record = this.state.get<T>(key);
+    if (record == null) return null;
+
+    this.state.delete(key);
 
     return record;
   }
