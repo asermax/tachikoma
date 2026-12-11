@@ -19,6 +19,14 @@ export interface ResultUsage {
 
 export type AgentEvent =
   | { kind: "agent_start" }
+  /**
+   * A further assistant turn begins in this exchange (pi's `turn_start`, except the exchange's first):
+   * the text that follows is a new segment — a steered or queued message was consumed, a tool result
+   * returned, or the previous turn is being replaced. `retry` is true when pi discarded the previous
+   * turn and regenerates it (its auto-retry, or the compact-and-retry after a truncated response), so
+   * text already streamed for that turn is superseded.
+   */
+  | { kind: "turn-start"; retry?: boolean }
   | { kind: "text"; text: string }
   | { kind: "thinking"; text: string }
   | { kind: "tool-start"; toolCallId: string; toolName: string; args: Record<string, unknown> }

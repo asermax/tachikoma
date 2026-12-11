@@ -53,10 +53,32 @@ const collectUsage = (messages: AgentEndEvent["messages"]): ResultUsage => {
 const usageBindings = (result: ResultUsage | null) =>
   result != null ? { usage: result.usage, costUsd: result.costUsd } : {};
 
-const mapSessionEvent = (event: SessionEvent): AgentEvent | null => {
+/**
+ * What one exchange's mapping remembers between pi events. One prompt can hold several assistant
+ * turns: pi drains steered messages between turns and continues a run after a retry, each behind a
+ * `turn_start`.
+ */
+interface ExchangeProgress {
+  /** Whether pi already started a turn in this exchange. The first `turn_start` has nothing before it. */
+  turnStarted: boolean;
+  /** Whether pi announced that the next turn regenerates the one that just ended; consumed by it. */
+  retrying: boolean;
+}
+
+const mapSessionEvent = (event: SessionEvent, progress: ExchangeProgress): AgentEvent | null => {
   switch (event.type) {
     case "agent_start":
       return { kind: "agent_start" };
+
+    case "turn_start": {
+      const first = !progress.turnStarted;
+      const retry = progress.retrying;
+      progress.turnStarted = true;
+      progress.retrying = false;
+      if (first) return null;
+
+      return { kind: "turn-start", ...(retry ? { retry: true } : {}) };
+    }
 
     case "message_update": {
       const update = event.assistantMessageEvent;
@@ -87,7 +109,14 @@ const mapSessionEvent = (event: SessionEvent): AgentEvent | null => {
     case "compaction_start":
       return { kind: "status", text: "Compacting conversation…" };
 
+    case "compaction_end":
+      // pi omits a response that overflowed or was truncated and retries the turn once compaction
+      // succeeds (`willRetry`), so the next turn replaces the one that just ended.
+      if (event.willRetry) progress.retrying = true;
+      return null;
+
     case "auto_retry_start":
+      progress.retrying = true;
       return { kind: "status", text: "Provider hiccup — retrying…" };
 
     default:
@@ -98,7 +127,8 @@ const mapSessionEvent = (event: SessionEvent): AgentEvent | null => {
 /**
  * Run one prompt against a pi session, exposing the stream as domain AgentEvents.
  * The iterator completes only after pi's prompt() promise settles, so consumers
- * can treat iteration end as exchange end.
+ * can treat iteration end as exchange end. Each assistant turn after the
+ * exchange's first is announced with a `turn-start` event before its text.
  */
 export const streamPrompt = (
   session: AgentSession,
@@ -106,6 +136,7 @@ export const streamPrompt = (
   log: Logger,
 ): AsyncIterable<AgentEvent> => {
   const queue: AgentEvent[] = [];
+  const progress: ExchangeProgress = { turnStarted: false, retrying: false };
   let wake: (() => void) | null = null;
   let finished = false;
   let failure: unknown = null;
@@ -128,7 +159,7 @@ export const streamPrompt = (
       lastResult = collectUsage(event.messages);
     }
 
-    push(mapSessionEvent(event));
+    push(mapSessionEvent(event, progress));
   });
 
   const run = session

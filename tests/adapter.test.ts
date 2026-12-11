@@ -224,6 +224,163 @@ describe("streamPrompt", () => {
     expect(events).toEqual([{ kind: "result", stopReason: "done", sessionId: "session-1" }]);
   });
 
+  it("announces each assistant turn after the exchange's first with a turn-start event", async () => {
+    const session = fakeSession(async (emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "First." },
+      });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Second." },
+      });
+    });
+
+    const events = await collect(streamPrompt(session, "hi", log));
+
+    // The exchange's own first turn has nothing before it, so it is not announced.
+    expect(events).toEqual([
+      { kind: "agent_start" },
+      { kind: "text", text: "First." },
+      { kind: "turn-start" },
+      { kind: "text", text: "Second." },
+      { kind: "result", stopReason: "done", sessionId: "session-1" },
+    ]);
+  });
+
+  it("flags the turn that replaces a failed one after an auto-retry, and only that turn", async () => {
+    const session = fakeSession(async (emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Partial." },
+      });
+      emit({ type: "auto_retry_start" });
+      // pi continues the run, which opens with its own agent_start: the announced retry survives it.
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Complete." },
+      });
+      emit({ type: "turn_start" });
+    });
+
+    const events = await collect(streamPrompt(session, "hi", log));
+
+    expect(events).toEqual([
+      { kind: "agent_start" },
+      { kind: "text", text: "Partial." },
+      { kind: "status", text: "Provider hiccup — retrying…" },
+      { kind: "agent_start" },
+      { kind: "turn-start", retry: true },
+      { kind: "text", text: "Complete." },
+      { kind: "turn-start" },
+      { kind: "result", stopReason: "done", sessionId: "session-1" },
+    ]);
+  });
+
+  it("flags the turn pi retries after a compaction recovers a truncated response", async () => {
+    const session = fakeSession(async (emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Truncated." },
+      });
+      emit({ type: "compaction_start" });
+      emit({
+        type: "compaction_end",
+        reason: "overflow",
+        result: undefined,
+        aborted: false,
+        willRetry: true,
+      });
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Regenerated." },
+      });
+    });
+
+    const events = await collect(streamPrompt(session, "hi", log));
+
+    expect(events).toEqual([
+      { kind: "agent_start" },
+      { kind: "text", text: "Truncated." },
+      { kind: "status", text: "Compacting conversation…" },
+      { kind: "agent_start" },
+      { kind: "turn-start", retry: true },
+      { kind: "text", text: "Regenerated." },
+      { kind: "result", stopReason: "done", sessionId: "session-1" },
+    ]);
+  });
+
+  it("announces a plain turn after a compaction that keeps the response", async () => {
+    const session = fakeSession(async (emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Kept." },
+      });
+      emit({ type: "compaction_start" });
+      emit({
+        type: "compaction_end",
+        reason: "threshold",
+        result: undefined,
+        aborted: false,
+        willRetry: false,
+      });
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Next." },
+      });
+    });
+
+    const events = await collect(streamPrompt(session, "hi", log));
+
+    // The turn is announced like any later turn, without the retry flag.
+    expect(events).toEqual([
+      { kind: "agent_start" },
+      { kind: "text", text: "Kept." },
+      { kind: "status", text: "Compacting conversation…" },
+      { kind: "agent_start" },
+      { kind: "turn-start" },
+      { kind: "text", text: "Next." },
+      { kind: "result", stopReason: "done", sessionId: "session-1" },
+    ]);
+  });
+
+  it("emits no turn-start for a retry whose turn never starts", async () => {
+    const session = fakeSession(async (emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Partial." },
+      });
+      // The run is aborted during the backoff: pi announces the retry but never starts its turn.
+      emit({ type: "auto_retry_start" });
+    });
+
+    const events = await collect(streamPrompt(session, "hi", log));
+
+    expect(events).toEqual([
+      { kind: "agent_start" },
+      { kind: "text", text: "Partial." },
+      { kind: "status", text: "Provider hiccup — retrying…" },
+      { kind: "result", stopReason: "done", sessionId: "session-1" },
+    ]);
+  });
+
   it("defaults tool-start args to an empty object when absent", async () => {
     const session = fakeSession(async (emit) => {
       emit({ type: "tool_execution_start", toolCallId: "t9", toolName: "noop" });
