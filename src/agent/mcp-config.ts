@@ -22,7 +22,7 @@ import type { Logger } from "../log.ts";
  * ignoring the session's `agentDir` (`{workspace}/.tachikoma/pi`). pi's `loadMcpConfig` and its
  * pi-specific validation layer are not exported from `@earendil-works/pi-coding-agent`
  * (`package.json` `exports` blocks deep imports), so this module mirrors those two files of
- * pi 1.8.0 against Tachikoma's `agentDir` and `{cwd}/.pi/mcp.json`. The shared server-entry
+ * pi 1.9.0 against Tachikoma's `agentDir` and `{cwd}/.pi/mcp.json`. The shared server-entry
  * validation underneath is pi's own, imported from `@earendil-works/pi-mcp`.
  *
  * Re-verify parity against pi's `dist/extensions/mcp/config.js` and `dist/core/mcp-servers.js`

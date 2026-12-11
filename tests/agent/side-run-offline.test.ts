@@ -149,7 +149,7 @@ describe("SideRunner.choose on the wire", () => {
   const KEY = "test-typesafe-key";
   /** A credential from the other source pi reads: the provider's environment variable. */
   const ENV_KEY = "test-typesafe-env-key";
-  /** How pi names that variable (`envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"])`, pi-ai 1.8.0). */
+  /** How pi names that variable (`envApiKeyAuth("TypeSafe API key", ["TYPESAFE_API_KEY"])`, pi-ai 1.9.0). */
   const KEY_VARIABLE = "TYPESAFE_API_KEY";
 
   /** The request a job's classifier entry would build, as `side-run.test.ts` does. */
@@ -343,7 +343,7 @@ describe("SideRunner.choose on the wire", () => {
 
     const error = await rejectionOf(choose({ isLast: true }));
 
-    // pi-ai's default at 1.8.0 is two retries on a 500. The last entry keeps them, and Tachikoma
+    // pi-ai's default at 1.9.0 is two retries on a 500. The last entry keeps them, and Tachikoma
     // adds no retry of its own around a classifier call.
     expect(sent).toHaveLength(3);
     expect(error).toMatchObject({ message: "System One API error (500): upstream exploded" });
