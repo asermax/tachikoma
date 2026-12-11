@@ -11,7 +11,7 @@ pi's own use of schemas splits in two. `pi-coding-agent` builds its tool and set
 
 ## Decision
 
-Use **TypeBox 1.x everywhere**, pinned to the exact version `@earendil-works/pi-coding-agent` depends on and kept in lockstep with it (`typebox@1.3.27` for pi-coding-agent 1.6.0), so the tree holds one copy of the library. One schema language for:
+Use **TypeBox 1.x everywhere**, pinned to the exact version `@earendil-works/pi-coding-agent` depends on and kept in lockstep with it (`typebox@1.3.27` for pi-coding-agent 1.9.0), so the tree holds one copy of the library. One schema language for:
 
 - Tool parameter schemas passed to `pi.registerTool` / `defineTool`
 - Configuration schema validation with defaults

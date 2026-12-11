@@ -93,7 +93,9 @@ silently.
   tool-start/tool-end events are for correlation only — they do not carry the tool's semantics, so the
   tool still logs its own action. (First-party tools are in-process via `registerTool` per DES-001;
   external MCP servers arrive through pi's built-in `mcp` extension rather than a Tachikoma-owned
-  layer.)
+  layer. Its problems — a failed connection, a server that needs a sign-in — reach this logger through
+  a notification bridge on that built-in, because a session bound without a UI drops pi's
+  `ctx.ui.notify`.)
 
 - **Correlation + duration.** Start and result lines for a long-running action carry the joining id
   (`sessionId`/`trunkId`/`branchId`/`instanceId`/`toolCallId`) and the result line a `durationMs`

@@ -46,7 +46,7 @@ operator's personal `~/.pi/agent/`, except machine-level credential sharing for
   extension opt-outs (`"extensions": ["-builtin:mcp"]`, `"-builtin:codemode"`,
   `"-builtin:tool-search"`).
 - **`{workspace}/.tachikoma/pi/models.json`** — custom provider/model entries.
-- **`{workspace}/.tachikoma/pi/mcp.json`** (agent-dir, recommended for credentials) and
+- **`{workspace}/.tachikoma/pi/mcp.json`** (agent-dir, recommended for personal servers) and
   **`{workspace}/.pi/mcp.json`** (project-level overrides) — MCP server definitions under
   `"mcpServers"`, supporting stdio (`command`, `args`, `env`, `cwd`) and streamable HTTP (`url`,
   `headers`, `oauth`, `auth`; legacy `sse` is unsupported). Add
@@ -56,7 +56,14 @@ operator's personal `~/.pi/agent/`, except machine-level credential sharing for
     tools without removing them from `codemode`).
   - `"exposure": "direct"` declares tools immediately **and** keeps them callable from `codemode`
     scripts; `"hidden"` suppresses them; `"toolExposure"` overrides individual tools or globs.
-  - OAuth remote servers sign in with `pi mcp login <server>` (`~/.pi/agent/mcp-auth.json`).
-  - Server log notifications write to `{workspace}/.tachikoma/pi/mcp.log`.
+  - An OAuth server's sign-in lives in the main pi folder (`~/.pi/agent/mcp-auth.json`), not under
+    `.tachikoma/pi/`. pi's CLI writes it there only when run with its own agent dir, and only for a
+    server it can see — `~/.pi/agent/mcp.json` or a trusted project's `.pi/mcp.json`, never
+    `.tachikoma/pi/mcp.json`. Add the server under the same name and URL (`pi mcp add <server>
+    --url <url>`), then run `pi mcp login <server>`. A sign-in made with
+    `PI_CODING_AGENT_DIR={workspace}/.tachikoma/pi` lands where no session reads it.
+  - A server that cannot connect or needs a sign-in is reported in the log once per session with
+    its name and the reason; a missing sign-in is picked up on the next turn once it is stored.
+  - Server log messages write to `{workspace}/.tachikoma/pi/mcp.log`.
   - Changes to `{workspace}/.tachikoma/pi/mcp.json`, `{workspace}/.pi/mcp.json`, or pi settings
     take effect on the next session open / restart.
