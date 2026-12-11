@@ -73,6 +73,7 @@ The `upgrade_self` tool installs the latest version and schedules a deferred res
 - Given a restart, when the restarter runs, then the process the launcher started is still the one running afterwards — same pid and parent — its output reaches the same stdout stream, and its eventual exit code is the successor's (R17)
 - Given arguments and an environment variable assigned during the run, when the process re-execs, then the successor receives the same command line and that variable (R17)
 - Given the node executable is missing or not executable, or the platform has no `process.execve`, when the restarter runs, then it throws a descriptive error naming the cause, does not attempt the exec, and the process keeps running so its caller can exit non-zero (R19)
+- Given a deferred restart changes the trunk (the trunk it leaves counts as stale at the successor's startup), when the successor has started, then that trunk is closed as any left open and the trunk opened next starts with a brief of the interrupted work (see [conversation-loop](conversation-loop.md), R22)
 
 ### Startup Reconciliation and Rollback (R10, R11, R12, R18)
 

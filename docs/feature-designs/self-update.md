@@ -25,6 +25,7 @@ Tachikoma ships as the global npm package `@asermax/tachikoma`. Keeping a self-h
 - Notifications ([notifications.md](notifications.md)): all user-facing output (update available, back online, rollback failed) is emitted on the `notify` app event, not delivered directly
 - Scheduler ([core-shell.md](../feature-specs/core-shell.md)): the periodic check is a cron job via `app.scheduler.cron`
 - Extension host ([core-shell.md](../feature-specs/core-shell.md)): startup reconciliation runs as an `app.bootstrap` hook, so it executes after all extensions have set up and the notification router is subscribed
+- Conversation loop ([conversation-loop.md](conversation-loop.md)): a deferred restart that changes the trunk hands the interrupted work on — the drain records the trunk it leaves live, and the trunk opened after the restart starts with a brief of its live topic. The loop reads its own record, not the restart marker, so the boot a failed upgrade's rollback produces is handed the work on as well
 
 ## Design Overview
 
