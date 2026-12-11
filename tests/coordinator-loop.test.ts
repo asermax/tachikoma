@@ -759,7 +759,7 @@ describe("Coordinator.run shutdown sequence", () => {
       },
     });
 
-    const { coordinator } = makeCoordinator(db, createAgent(session), regs);
+    const { coordinator, trunkState } = makeCoordinator(db, createAgent(session), regs);
     const shutdownStatus = vi.fn(async () => {});
     coordinator.attachChannel(createChannel({ shutdownStatus }));
 
@@ -773,6 +773,8 @@ describe("Coordinator.run shutdown sequence", () => {
 
     expect(shutdownStatus).toHaveBeenCalledWith("Wrapping up the conversation…");
     expect(shutdownStatus).toHaveBeenCalledWith("Done");
+    // Nor does it ask the successor to hand work on: only a restart writes that record.
+    expect(trunkState.getRestart()).toBeNull();
     // The persisted trunk pointer survives shutdown with no close pipeline, while the in-memory
     // session is torn down via disposeSession so per-session MCP subprocesses do not orphan.
     expect(ppCalls).toEqual([]);
@@ -1879,6 +1881,62 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
 
     expect(exchanges).toBe(2);
     expect(session.steer).toHaveBeenCalledWith("one more thing");
+  });
+
+  it("records the live trunk for the successor before the re-exec", async () => {
+    const session = createSession({ sessionFile: "/tmp/live.jsonl" });
+    const { coordinator, trunkState, log } = makeCoordinator(
+      db,
+      createAgent(session),
+      createRegistrations(),
+      () => new Date("2026-12-10T01:53:40Z"),
+    );
+    coordinator.attachChannel(
+      createChannel({
+        respond: vi.fn(async (exchange: Exchange) => {
+          // restart_self / upgrade_self ran during the exchange.
+          coordinator.requestRestart(() => {
+            throw new Error("__restart__");
+          });
+          await drainExchange(exchange);
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+    coordinator.submit(textMsg("restart please"));
+    await loop;
+
+    // The drain records the trunk the restart leaves live, for the successor's recovery to consume.
+    expect(trunkState.getRestart()).toEqual({
+      sessionFile: "/tmp/live.jsonl",
+      requestedAt: "2026-12-10T01:53:40.000Z",
+    });
+    expect(log.info).toHaveBeenCalledWith(
+      { sessionFile: "/tmp/live.jsonl", day: "2026-12-10" },
+      "restart requested with a live trunk",
+    );
+    // The pointer is left in place as before: the trunk is not closed here.
+    expect(trunkState.getActive()?.sessionFile).toBe("/tmp/live.jsonl");
+  });
+
+  it("records no restart when no trunk is live at the drain", async () => {
+    const { coordinator, trunkState } = makeCoordinator(db, createAgent(createSession()));
+    const restart = vi.fn(() => {
+      throw new Error("__restart__");
+    });
+    coordinator.requestRestart(restart);
+    coordinator.attachChannel(createChannel());
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+    controller.abort();
+    await loop;
+
+    // Nothing was under way, so there is nothing to hand on; the restart itself still goes ahead.
+    expect(trunkState.getRestart()).toBeNull();
+    expect(coordinator.consumeRestartRequest()).toBe(restart);
   });
 
   it("does not process a later message once a restart is pending", async () => {
