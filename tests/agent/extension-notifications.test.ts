@@ -11,38 +11,17 @@ import {
   serversNeedingSignIn,
   withNotificationSink,
 } from "../../src/agent/extension-notifications.ts";
-
-type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
-
-/** A pi stand-in recording the handler a factory registers through `on`, per event. */
-const recordingPi = () => {
-  const handlers = new Map<string, Handler>();
-  const unsubscribe = vi.fn();
-  const sendMessage = vi.fn();
-  const pi = {
-    on(event: string, handler: Handler) {
-      handlers.set(event, handler);
-      return unsubscribe;
-    },
-    sendMessage,
-  } as unknown as ExtensionAPI;
-  return { pi, handlers, unsubscribe, sendMessage };
-};
+import { recordingPi } from "./helpers.ts";
 
 /**
  * A `ctx` stand-in built the way pi's runner builds one: its members are getters and closures
- * over state, read on each access rather than copied.
+ * over state, read on each access rather than copied. `notify` and `setStatus` are pi's own.
  */
 const recordingCtx = () => {
   const state = { hasUI: false, idle: true };
-  let piNotifications = 0;
+  const notify = vi.fn();
   const setStatus = vi.fn();
-  const ui = {
-    notify: () => {
-      piNotifications += 1;
-    },
-    setStatus,
-  };
+  const ui = { notify, setStatus };
   const ctx = {
     get hasUI() {
       return state.hasUI;
@@ -53,12 +32,7 @@ const recordingCtx = () => {
     cwd: "/ws",
     isIdle: () => state.idle,
   };
-  return {
-    ctx: ctx as unknown as ExtensionContext,
-    setStatus,
-    state,
-    piNotifications: () => piNotifications,
-  };
+  return { ctx: ctx as unknown as ExtensionContext, notify, setStatus, state };
 };
 
 type Capture = (ctx: ExtensionContext) => void;
@@ -145,11 +119,11 @@ describe("withNotificationSink", () => {
     wrapped.ui.notify("MCP servers need attention", "warning");
     wrapped.ui.notify("still connecting");
 
-    // pi's own notify ran both times, and the sink heard each message with pi's type.
-    expect(source.piNotifications()).toBe(2);
+    // pi's own notify ran both times, and the sink heard each message, an omitted type as `info`.
+    expect(source.notify).toHaveBeenCalledTimes(2);
     expect(sink.mock.calls).toEqual([
       ["MCP servers need attention", "warning"],
-      ["still connecting", undefined],
+      ["still connecting", "info"],
     ]);
   });
 
@@ -195,13 +169,17 @@ describe("withNotificationSink", () => {
     expect(received?.on).not.toBe(pi.on);
   });
 
-  it("does not touch the ctx of a factory that was not wrapped", () => {
-    const { pi, handlers } = recordingPi();
-    const source = recordingCtx();
-    const seen: ExtensionContext[] = [];
-    ctxOnSessionStart((ctx) => void seen.push(ctx))(pi);
+  it("leaves the ctx pi passed as it was, so a handler of another extension sharing it sees pi's own ui", () => {
+    const sink = vi.fn<NotificationSink>();
+    const { wrapped, source } = ctxUnderSink("session_start", sink);
 
-    handlers.get("session_start")?.({ type: "session_start" }, source.ctx);
-    expect(seen).toEqual([source.ctx]);
+    wrapped.ui.notify("MCP servers need attention", "warning");
+    expect(source.notify).toHaveBeenCalledTimes(1);
+    expect(sink).toHaveBeenCalledTimes(1);
+
+    // pi builds one `ctx` per event and hands it to every extension's handler.
+    source.ctx.ui.notify("another extension's report");
+    expect(source.notify).toHaveBeenCalledTimes(2);
+    expect(sink).toHaveBeenCalledTimes(1);
   });
 });

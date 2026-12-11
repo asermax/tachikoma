@@ -140,9 +140,8 @@ export const resolveSessionTools = (
  * - `replaceable: true`: yields cleanly when a third-party extension claims `/mcp`, `codemode`,
  *   or `tool_search`.
  *
- * The `mcp` built-in's factory is wrapped so its notifications reach Tachikoma's logger: a
- * session bound without a `uiContext` gives every extension a no-op UI, and a server that needs
- * a sign-in or failed to connect is reported only through it.
+ * The `mcp` built-in's factory is wrapped with {@link withNotificationSink} so its notifications
+ * reach `log` instead of pi's no-op UI.
  *
  * `llama.cpp` is CLI-only (not exported from `@earendil-works/pi-coding-agent`) and omitted.
  */
@@ -185,8 +184,9 @@ export const selectPiBuiltinExtensions = (
  * with what to run, because pi's report ends with "Run /mcp to fix.", which Tachikoma's channels
  * cannot do. OAuth credentials stay on pi's default store, the `mcp-auth.json` of pi's agent dir.
  */
-const mcpNotificationSink = (log: Logger): NotificationSink => {
-  const notify: NotificationSink = (text, type = "info") => {
+const mcpNotificationSink =
+  (log: Logger): NotificationSink =>
+  (text, type) => {
     log[notificationLevel(type)](
       { extension: "builtin:mcp", type, text },
       "pi extension notification",
@@ -202,5 +202,3 @@ const mcpNotificationSink = (log: Logger): NotificationSink => {
       );
     }
   };
-  return notify;
-};

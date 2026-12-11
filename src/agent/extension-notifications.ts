@@ -1,4 +1,8 @@
-import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionContext,
+  ExtensionFactory,
+  ExtensionHandler,
+} from "@earendil-works/pi-coding-agent";
 
 /**
  * What an extension reports through `ctx.ui.notify`, routed to Tachikoma.
@@ -12,10 +16,10 @@ import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-codi
  */
 
 /** The severities pi's `notify` takes. */
-export type NotificationType = "info" | "warning" | "error";
+export type NotificationType = NonNullable<Parameters<ExtensionContext["ui"]["notify"]>[1]>;
 
-/** Receives a notification; `type` is what pi was given, `info` when it was omitted. */
-export type NotificationSink = (message: string, type?: NotificationType) => void;
+/** Receives a notification; `type` is pi's severity, `info` when pi was given none. */
+export type NotificationSink = (message: string, type: NotificationType) => void;
 
 /** The logger method a notification of `type` belongs to. */
 export const notificationLevel = (type: NotificationType): "info" | "warn" | "error" =>
@@ -28,26 +32,31 @@ export const notificationLevel = (type: NotificationType): "info" | "warn" | "er
 export const serversNeedingSignIn = (report: string): string[] =>
   [...report.matchAll(/^ {2}(.+): needs sign-in$/gm)].flatMap((match) => match[1] ?? []);
 
-/** `ctx`, with a `ui.notify` that reports to `notify` as well as to pi. */
-const notifying = (ctx: ExtensionContext, notify: NotificationSink): ExtensionContext =>
-  new Proxy(ctx, {
-    get(target, property) {
-      if (property !== "ui") return Reflect.get(target, property);
-      const ui = target.ui;
-      return new Proxy(ui, {
-        get: (original, member) =>
-          member === "notify"
-            ? (message: string, type?: NotificationType) => {
-                original.notify(message, type);
-                notify(message, type);
-              }
-            : Reflect.get(original, member),
-      });
-    },
+/**
+ * `target` with one member replaced: reading `member` yields `replace` applied to what `target`
+ * holds there, each time it is read; every other member is read through.
+ */
+const withMember = <T extends object, K extends keyof T>(
+  target: T,
+  member: K,
+  replace: (original: T[K]) => unknown,
+): T =>
+  new Proxy(target, {
+    get: (original, property) =>
+      property === member ? replace(original[member]) : Reflect.get(original, property),
   });
 
+/** `ctx`, with a `ui.notify` that reports to `notify` as well as to pi. */
+const notifying = (ctx: ExtensionContext, notify: NotificationSink): ExtensionContext =>
+  withMember(ctx, "ui", (ui) =>
+    withMember(ui, "notify", (piNotify) => (message: string, type?: NotificationType) => {
+      piNotify(message, type);
+      notify(message, type ?? "info");
+    }),
+  );
+
 /** A handler as each of `on`'s overloads passes it: the event, then its `ctx`. */
-type AnyHandler = (event: never, ctx: ExtensionContext) => unknown;
+type AnyHandler = ExtensionHandler<never>;
 
 /**
  * `factory`, with every handler it registers through `pi.on(...)` seeing a `ctx` whose
@@ -58,16 +67,12 @@ export const withNotificationSink =
   (factory: ExtensionFactory, notify: NotificationSink): ExtensionFactory =>
   (pi) =>
     factory(
-      new Proxy(pi, {
-        get(target, property, receiver) {
-          if (property !== "on") return Reflect.get(target, property, receiver);
-          // `on` is overloaded per event, and `never` is the one type every overload accepts.
-          return (event: string, handler: AnyHandler) =>
-            target.on(
-              event as never,
-              ((received: never, ctx: ExtensionContext) =>
-                handler(received, notifying(ctx, notify))) as never,
-            );
-        },
+      withMember(pi, "on", () => (event: string, handler: AnyHandler) => {
+        // `on` is overloaded per event, and `never` is the one type every overload accepts.
+        return pi.on(
+          event as never,
+          ((received: never, ctx: ExtensionContext) =>
+            handler(received, notifying(ctx, notify))) as never,
+        );
       }),
     );

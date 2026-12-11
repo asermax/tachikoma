@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
-import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionAPI,
+  type ExtensionContext,
+  ModelRegistry,
+  ModelRuntime,
+} from "@earendil-works/pi-coding-agent";
 import { type Mock, type MockInstance, vi } from "vitest";
 
 import {
@@ -45,6 +50,34 @@ export const rejectionOf = async (promise: Promise<unknown>): Promise<unknown> =
 
 /** A log line as a case reads it: its bindings, then its message. */
 export type LogLine = [bindings: Record<string, unknown>, message: string];
+
+// ---- A pi extension API stand-in ----------------------------------------------
+
+/** A handler as a factory registers it through `on`: the event, then its `ctx`. */
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+
+/** A pi stand-in recording the handler a factory registers through `on`, per event. */
+export const recordingPi = (): {
+  /** The stand-in a factory registers its handlers on. */
+  pi: ExtensionAPI;
+  /** The last handler registered per event name. */
+  handlers: Map<string, Handler>;
+  /** What the stand-in's `on` returns. */
+  unsubscribe: Mock<Procedure>;
+  sendMessage: Mock<Procedure>;
+} => {
+  const handlers = new Map<string, Handler>();
+  const unsubscribe = vi.fn();
+  const sendMessage = vi.fn();
+  const pi = {
+    on(event: string, handler: Handler) {
+      handlers.set(event, handler);
+      return unsubscribe;
+    },
+    sendMessage,
+  } as unknown as ExtensionAPI;
+  return { pi, handlers, unsubscribe, sendMessage };
+};
 
 // ---- A classification job's fake side runner (a structural fake: no provider, no network) ----
 
