@@ -3,11 +3,10 @@ import { type Bot, GrammyError, HttpError } from "grammy";
 import type { Message, ReactionTypeEmoji } from "grammy/types";
 
 import type { Channel, ChannelRuntime, Delivery, Exchange } from "../../channels/types.ts";
-import type { AgentEvent } from "../../domain/agent-events.ts";
-import type { InboundMessage } from "../../domain/message.ts";
+import type { DecisionHeader, InboundMessage } from "../../domain/message.ts";
 import type { Logger } from "../../log.ts";
 import { buildMultiSelectKeyboard, unpackCallbackData } from "./buttons.ts";
-import { toTelegramEntities } from "./entities.ts";
+import type { TelegramPayload } from "./entities.ts";
 import {
   isButtonDrivenTurn,
   mapButtonTap,
@@ -574,35 +573,37 @@ export class TelegramChannel implements Channel {
     const log = this.log();
 
     // The mutex is held only for the seed handoff and finalize — not for the entire
-    // streaming loop. This keeps the lock free during before_agent_start so that
-    // preparation-phase status calls (e.g. skill detection) can send their lead-in
-    // messages without queueing behind respond(). status() sends that lead-in
-    // fire-and-forget, so initStreamingRenderer claims the seed under the same mutex —
-    // serialized behind any in-flight lead-in send — so the streamed response always
-    // reclaims it (or deletes it on a no-text turn) instead of orphaning it.
+    // streaming loop. This keeps the lock free during preparation (including pre-run
+    // compaction, before_agent_start skill detection, and the coordinator's generation
+    // status) so status() calls can send or edit the lead-in without queueing behind
+    // respond(). status() drives showLeadIn fire-and-forget, so startStreamingRenderer
+    // claims the seed under the same FIFO mutex — strictly behind any in-flight lead-in
+    // send/edit — guaranteeing the streamed response reclaims it (or deletes it on a
+    // no-text turn) instead of orphaning it.
     const startedAt = Date.now();
     let notifyingToolUsed = false;
     // Reset the pin rendezvous for this exchange (clears any state an aborted prior exchange
     // left behind). The pin is performed inline at the pin_message tool-start, not at finalize.
     this.resetPinRendezvous();
 
-    // Initialize the renderer on first event (agent_start), under a brief mutex hold.
-    // Returns null if no events arrive (e.g. aborted before agent_start).
-    const initResult = await this.initStreamingRenderer(events);
-    if (initResult == null) return;
-
-    const { renderer, remainingEvents, stopTyping } = initResult;
-
-    // Anchor the turn-scoped decision header before any text streams so every edit recomposes it
-    // (KD9). Absent ⇒ no header. The renderer is per-exchange, so the header is naturally turn-scoped.
-    // When the header carries a `reaction`, the decision surfaces as a reaction on the outbound message
-    // (set after finalize, once its id is known) instead of as italic header text — so the text header is
-    // NOT rendered for this exchange.
     const reaction = header?.reaction;
-    if (header != null && reaction == null) renderer.setHeader(header);
+    const stopTyping = startTyping(this.bot.api, this.options.chatId, log);
+    let renderer: StreamRenderer | null = null;
 
     try {
-      for await (const event of remainingEvents) {
+      for await (const event of events) {
+        if (renderer == null) {
+          // Leading status events before the run starts (e.g. pre-run compaction inside
+          // pi's _prepareRun, ahead of before_agent_start) are still preparation lines:
+          // surface them on the lead-in and keep waiting so before_agent_start and the
+          // coordinator's generation status all share that one provisional message.
+          if (event.kind === "status") {
+            this.status(event.text);
+            continue;
+          }
+          renderer = await this.startStreamingRenderer(header);
+        }
+
         switch (event.kind) {
           case "text":
             await renderer.appendText(event.text);
@@ -657,6 +658,10 @@ export class TelegramChannel implements Channel {
       stopTyping();
     }
 
+    // Stream ended before any non-status event arrived (e.g. aborted before agent_start):
+    // nothing to finalize, and stopTyping() already ran above.
+    if (renderer == null) return;
+
     const { outboundId, chunks } = await this.finalizeResponse(
       renderer,
       startedAt,
@@ -707,35 +712,21 @@ export class TelegramChannel implements Channel {
   }
 
   /**
-   * Consume the first event from the stream and use it to initialize the streaming
-   * renderer under a brief mutex hold. Returns null if no events arrive (e.g.
-   * aborted before agent_start). The lead-in message (if any) is claimed as the
-   * renderer's seed so the streamed response edits it in place.
+   * Claim the preparation lead-in (if any), construct and configure the per-exchange
+   * streaming renderer, and publish it under one brief send-mutex hold. status() sends
+   * preparation and generation lead-in lines fire-and-forget (showLeadIn is async and not
+   * awaited by status()), so a lead-in send/edit can still be in flight when agent_start
+   * arrives. Claiming here, serialized FIFO behind showLeadIn, guarantees we see the
+   * settled lead-in id (if any) and reclaim or delete it instead of orphaning it — while
+   * keeping StreamRenderer's lastEditAt at 0 so an immediate tool-start or status is never
+   * dropped by EDIT_THROTTLE_MS.
    */
-  private async initStreamingRenderer(events: AsyncIterable<AgentEvent>): Promise<{
-    renderer: StreamRenderer;
-    remainingEvents: AsyncIterable<AgentEvent>;
-    stopTyping: () => void;
-  } | null> {
-    const iterator = events[Symbol.asyncIterator]();
-    const first = await iterator.next();
-    if (first.done) return null;
-
-    // Re-wrap the remaining events as a new iterable.
-    const remaining: AsyncIterable<AgentEvent> = {
-      [Symbol.asyncIterator]: () => iterator,
-    };
-
+  private async startStreamingRenderer(
+    header: DecisionHeader | undefined,
+  ): Promise<StreamRenderer> {
     const log = this.log();
-    const stopTyping = startTyping(this.bot.api, this.options.chatId, log);
 
-    // Claim the lead-in (and build the renderer) under the send mutex. status() sends the
-    // preparation lead-in fire-and-forget (showLeadIn is async and not awaited by status()),
-    // so a lead-in send can still be in flight when agent_start arrives — e.g. when skill
-    // classification resolves faster than the lead-in API call. Claiming here, serialized
-    // behind showLeadIn (FIFO mutex), guarantees we see the settled lead-in id (if any)
-    // rather than racing past it and orphaning the message after the streamed response.
-    const renderer = await this.mutex.run(async () => {
+    return this.mutex.run(async () => {
       const seedMessageId = this.leadInMessageId;
       this.leadInMessageId = null;
       const created = new StreamRenderer(
@@ -747,11 +738,14 @@ export class TelegramChannel implements Channel {
         this.options.collapseIntensiveWork,
         this.options.intensiveWorkThreshold,
       );
+      // Anchor a text-only turn-scoped decision header before publishing activeRenderer so
+      // every edit (including any queued showLeadIn that delegates right after this lock)
+      // recomposes it (KD9). Reaction-bearing headers surface as a reaction after finalize
+      // instead of italic text, so no text header is attached here.
+      if (header != null && header.reaction == null) created.setHeader(header);
       this.activeRenderer = created;
       return created;
     });
-
-    return { renderer, remainingEvents: remaining, stopTyping };
   }
 
   private async finalizeResponse(
@@ -908,48 +902,61 @@ export class TelegramChannel implements Channel {
   }
 
   /**
-   * Send `_${text}_` as a dedicated message, or edit the existing one in place —
-   * the shared create-then-edit core of the preparation lead-in and shutdown
-   * progress. Returns the message id to keep tracking (a new id on first send,
-   * the same id on edit).
+   * Send `text` literally in italics as a dedicated message, or edit the existing one in
+   * place — the shared create-then-edit core of the preparation lead-in, shutdown progress,
+   * and lifecycle progress. Builds the full-string `italic` entity directly rather than
+   * parsing markdown so user-configured status lines containing `_`, `*`, or `` ` `` render
+   * verbatim; empty text is a no-op returning `messageId` unchanged so callers can never
+   * trigger a Telegram 400 empty-text error. Returns the message id to keep tracking (a new
+   * id on first send, the same id on edit).
    */
   private async upsertDedicatedMessage(
     messageId: number | null,
     text: string,
   ): Promise<number | null> {
-    const display = `_${text}_`;
+    if (text.length === 0) return messageId;
+
+    const payload: TelegramPayload = {
+      text,
+      entities: [{ type: "italic", offset: 0, length: text.length }],
+    };
     if (messageId == null) {
-      // Silent under push notifications: this serves the preparation lead-in (later
-      // reclaimed into the streamed response, which forces its own push on
-      // completion) and shutdown status (informational, no push wanted). With push
-      // notifications off, default notification behavior applies.
-      return sendWithFallback(this.bot.api, this.options.chatId, toTelegramEntities(display), {
+      // Silent under push notifications: this serves the preparation/generation lead-in (later
+      // reclaimed into the streamed response, which forces its own push on completion) and
+      // shutdown/lifecycle status (informational, no push wanted). With push notifications off,
+      // default notification behavior applies (R24).
+      return sendWithFallback(this.bot.api, this.options.chatId, payload, {
         silent: this.options.pushNotifications,
       });
     }
-    await editWithFallback(
-      this.bot.api,
-      this.options.chatId,
-      messageId,
-      toTelegramEntities(display),
-      this.log(),
-    );
+    await editWithFallback(this.bot.api, this.options.chatId, messageId, payload, this.log());
     return messageId;
   }
 
   /**
-   * Surface a preparation status line on a single provisional message, created on
-   * the first call and edited in place thereafter. Serialized through the send
-   * mutex so it orders cleanly behind any in-flight send; initStreamingRenderer
-   * claims this id under that same mutex, so the streamed response reclaims it (or
-   * deletes it on a no-text turn) and the lead-in never lingers across an exchange.
+   * Surface a preparation or generation status line on a single provisional message, created
+   * on the first call and edited in place thereafter. Serialized through the send mutex so it
+   * orders cleanly behind any in-flight send; startStreamingRenderer claims this id under that
+   * same FIFO mutex, so the streamed response reclaims it (or deletes it on a no-text turn)
+   * and the lead-in never lingers across an exchange. If a renderer took over while this call
+   * waited on the mutex, delegate to its transient line rather than spawning an orphaned
+   * second lead-in message.
    */
   private async showLeadIn(text: string): Promise<void> {
     await this.mutex.run(async () => {
+      if (this.activeRenderer != null) {
+        try {
+          await this.activeRenderer.showTransient(text);
+        } catch (error) {
+          this.log().warn({ err: error }, "lead-in status failed");
+        }
+        return;
+      }
+
       try {
         this.leadInMessageId = await this.upsertDedicatedMessage(this.leadInMessageId, text);
       } catch (error) {
-        this.log().debug({ err: error }, "lead-in status failed");
+        this.log().warn({ err: error }, "lead-in status failed");
       }
     });
   }
