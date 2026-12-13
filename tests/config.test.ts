@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG_TEMPLATE } from "../src/config/default-template.ts";
 import { defaultConfigPath, loadConfig } from "../src/config/load.ts";
 import { ConfigError, parseWithSchema } from "../src/config/parse.ts";
-import { ConfigSchema } from "../src/config/schema.ts";
+import { ConfigSchema, DEFAULT_GENERATING_STATUSES } from "../src/config/schema.ts";
 import { resolveTimezone } from "../src/config/timezone.ts";
 
 /** Write a config file into a fresh temp directory and return its path. */
@@ -190,6 +190,47 @@ describe("config loading", () => {
     // A single reference, not a list: the shorthand the section comment documents.
     expect(example("topicShift")).toMatch(/^"/);
     expect(example("relatedBranch")).toMatch(/^\[/);
+  });
+
+  it("defaults coordinator.generatingStatuses to the built-in list and documents it in the template", async () => {
+    const path = join(await mkdtemp(join(tmpdir(), "tachi-config-")), "config.toml");
+
+    const { config } = await loadConfig(path);
+
+    expect(config.coordinator.generatingStatuses).toEqual([...DEFAULT_GENERATING_STATUSES]);
+    expect(config.coordinator.generatingStatuses[0]).toBe("Generating response…");
+
+    const text = await readFile(path, "utf8");
+    expect(text).toMatch(/^# generatingStatuses = \[/m);
+  });
+
+  it("loads custom coordinator.generatingStatuses lists, single strings, and empty arrays", async () => {
+    const listConfig = await loadConfig(
+      await writeConfig('[coordinator]\ngeneratingStatuses = ["Pondering…", "Cooking…"]\n'),
+    );
+    expect(listConfig.config.coordinator.generatingStatuses).toEqual(["Pondering…", "Cooking…"]);
+
+    const singleConfig = await loadConfig(
+      await writeConfig('[coordinator]\ngeneratingStatuses = "Thinking hard…"\n'),
+    );
+    expect(singleConfig.config.coordinator.generatingStatuses).toEqual(["Thinking hard…"]);
+
+    const emptyConfig = await loadConfig(
+      await writeConfig("[coordinator]\ngeneratingStatuses = []\n"),
+    );
+    expect(emptyConfig.config.coordinator.generatingStatuses).toEqual([]);
+  });
+
+  it("rejects invalid coordinator.generatingStatuses types with a ConfigError naming the field", async () => {
+    const tablePath = await writeConfig(
+      '[coordinator]\ngeneratingStatuses = { label = "Thinking…" }\n',
+    );
+    await expect(loadConfig(tablePath)).rejects.toThrow(ConfigError);
+    await expect(loadConfig(tablePath)).rejects.toThrow(/\/coordinator\/generatingStatuses/);
+
+    const nestedPath = await writeConfig('[coordinator]\ngeneratingStatuses = [["Thinking…"]]\n');
+    await expect(loadConfig(nestedPath)).rejects.toThrow(ConfigError);
+    await expect(loadConfig(nestedPath)).rejects.toThrow(/\/coordinator\/generatingStatuses/);
   });
 
   it("re-throws read errors that are not ENOENT", async () => {

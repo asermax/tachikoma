@@ -7,6 +7,17 @@ export const ThinkingLevelSchema = StringEnum(
   { default: "medium" },
 );
 
+/**
+ * The status lines that announce a response is being generated, one picked at random per exchange.
+ * The first is the wording; the rest are variants, and an operator can replace the whole list
+ * through `[coordinator].generatingStatuses`.
+ */
+export const DEFAULT_GENERATING_STATUSES = [
+  "Generating response…",
+  "Thinking…",
+  "Working on a response…",
+] as const;
+
 export const ConfigSchema = Type.Object({
   workspace: Type.Object(
     {
@@ -68,6 +79,10 @@ export const ConfigSchema = Type.Object({
       // the pending-input prompt expires (R9). Default 2 minutes; kept short so a stale prompt can't
       // capture a later, unrelated message. Transient (in-memory) — never survives a restart.
       pendingInputTtlMs: Type.Number({ default: 120_000 }),
+      // Status lines announcing that a response is being generated; one is picked at random per
+      // exchange. A single string counts as a one-entry list. A list with nothing usable in it
+      // falls back to the defaults (with a warning).
+      generatingStatuses: Type.Array(Type.String(), { default: [...DEFAULT_GENERATING_STATUSES] }),
     },
     { default: {} },
   ),

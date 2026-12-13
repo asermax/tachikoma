@@ -12,6 +12,8 @@ import { generateTrunkHandoff } from "./agent/trunk-handoff.ts";
 import { buildDigest } from "./channels/delivery-digest.ts";
 import { compareQueued, evaluate, type QueuedItem } from "./channels/delivery-queue.ts";
 import type { Channel, Delivery } from "./channels/types.ts";
+import { DEFAULT_GENERATING_STATUSES } from "./config/schema.ts";
+import type { AgentEvent } from "./domain/agent-events.ts";
 import { type DecisionHeader, decisionHeaderFrom, type InboundMessage } from "./domain/message.ts";
 import type { EventBus } from "./events.ts";
 import type { InboundContext, TrunkInbound } from "./extensions/api.ts";
@@ -42,6 +44,17 @@ interface ActiveTrunk {
  *   with no following exchange (nightly cron, stale-trunk recovery) where a lead-in would orphan.
  */
 type TrunkCloseVisibility = "transient" | "lifecycle";
+
+/** What a caller can tune on the coordinator beyond the collaborators it is wired to. */
+export interface CoordinatorOptions {
+  /**
+   * Status lines announcing that a response is being generated; one is picked at random per
+   * exchange. Unset uses `DEFAULT_GENERATING_STATUSES`, and so does a list with nothing usable in it.
+   */
+  generatingStatuses?: readonly string[];
+  /** Where that pick is drawn from: `Math.random`, or a source a test pins. */
+  random?: () => number;
+}
 
 export class Coordinator {
   private readonly inbox: InboundMessage[] = [];
@@ -119,6 +132,10 @@ export class Coordinator {
   private readonly pendingInputTtlMs: number;
   /** How long the final notification turn before a restart may run before it is abandoned. */
   private readonly finalTurnTimeoutMs: number;
+  /** The lines a generation announcement is picked from — never empty. */
+  private readonly generatingStatuses: GeneratingStatuses;
+  /** Where the announcement's pick is drawn from: `Math.random`, or a source a test pins. */
+  private readonly random: () => number;
   /**
    * Per-chat pending-input state (R9): keyed by channel (single-user bot). In-memory and ephemeral —
    * a restart drops it by design, so a stale prompt can never capture a post-restart message.
@@ -135,6 +152,7 @@ export class Coordinator {
     now: () => Date = () => new Date(),
     pendingInputTtlMs: number = DEFAULT_PENDING_INPUT_TTL_MS,
     finalTurnTimeoutMs: number = FINAL_TURN_TIMEOUT_MS,
+    options: CoordinatorOptions = {},
   ) {
     this.trunkState = trunkState;
     this.agent = agent;
@@ -146,6 +164,8 @@ export class Coordinator {
     this.now = now;
     this.pendingInputTtlMs = pendingInputTtlMs;
     this.finalTurnTimeoutMs = finalTurnTimeoutMs;
+    this.generatingStatuses = normalizeGeneratingStatuses(options.generatingStatuses, log);
+    this.random = options.random ?? Math.random;
   }
 
   // ---- channel wiring ---------------------------------------------------------
@@ -481,6 +501,40 @@ export class Coordinator {
       }
     } catch (error) {
       this.log.debug({ err: error }, "shutdown status rendering failed");
+    }
+  }
+
+  /**
+   * The line announcing that the response is being generated, drawn at random from the configured
+   * ones for this exchange. The index is clamped at both ends, so a source that answers outside
+   * [0, 1) still lands on a line of the list.
+   */
+  private pickGeneratingStatus(): string {
+    const lines = this.generatingStatuses;
+    const index = Math.min(Math.max(0, Math.floor(this.random() * lines.length)), lines.length - 1);
+
+    return lines[index] ?? lines[0];
+  }
+
+  /**
+   * Announce generation as an exchange's stream passes through: the first `agent_start` is the
+   * moment pi stops preparing the turn — trunk close, boundary detection and skill selection all
+   * run ahead of it — and asks the model. The line goes through `status()` like every preparation
+   * line, so a channel shows it the same way and the response takes its place. Once per exchange:
+   * a run pi continues after a retry opens with another `agent_start`, and by then a response is
+   * under way.
+   */
+  private async *announceGenerationStart(
+    events: AsyncIterable<AgentEvent>,
+  ): AsyncIterable<AgentEvent> {
+    let announced = false;
+
+    for await (const event of events) {
+      if (!announced && event.kind === "agent_start") {
+        announced = true;
+        this.status(this.pickGeneratingStatus());
+      }
+      yield event;
     }
   }
 
@@ -1023,7 +1077,9 @@ export class Coordinator {
       // A middleware (e.g. the commands extension) fully handled the message.
       if (message.metadata.handled === true) return;
 
-      const events = streamPrompt(active.session, renderPrompt(message), this.log);
+      const events = this.announceGenerationStart(
+        streamPrompt(active.session, renderPrompt(message), this.log),
+      );
       await this.channel?.respond({
         message,
         events,
@@ -1388,6 +1444,32 @@ const hasAssistantTurnSinceBase = (session: AgentSession, baseId: string | null)
  * hold the restart.
  */
 const FINAL_TURN_TIMEOUT_MS = 120_000;
+
+// ---- generation announcement --------------------------------------------------
+
+/** The lines a generation announcement is picked from: at least one, always. */
+type GeneratingStatuses = readonly [string, ...string[]];
+
+/**
+ * The configured generation status lines, trimmed and without blank ones. A list with nothing
+ * usable in it is the built-in default with a warning: an exchange always has a line to show, and
+ * a configured list that shows nothing is a failure the operator should see.
+ */
+const normalizeGeneratingStatuses = (
+  configured: readonly string[] | undefined,
+  log: Logger,
+): GeneratingStatuses => {
+  if (configured == null) return DEFAULT_GENERATING_STATUSES;
+
+  const [first, ...rest] = configured.map((line) => line.trim()).filter((line) => line.length > 0);
+
+  if (first === undefined) {
+    log.warn({ configured }, "no usable generating status line — using the defaults");
+    return DEFAULT_GENERATING_STATUSES;
+  }
+
+  return [first, ...rest];
+};
 
 /** The system-origin turn a set of queued items is delivered as. */
 const digestMessage = (items: QueuedItem[], channel: string, receivedAt: Date): InboundMessage => ({

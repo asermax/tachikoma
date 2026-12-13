@@ -87,6 +87,8 @@ export const runApp = async (options: RunOptions = {}): Promise<void> => {
       config.scheduler.timezone,
       undefined, // now — use the default real-time clock; the pending-input TTL is configured below
       config.coordinator.pendingInputTtlMs,
+      undefined, // finalTurnTimeoutMs — the built-in two-minute bound on the turn before a restart
+      { generatingStatuses: config.coordinator.generatingStatuses },
     );
 
     const host = new ExtensionHost({

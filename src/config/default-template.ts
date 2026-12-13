@@ -55,6 +55,12 @@ default = "telegram"
 # short so a stale prompt can't capture a later, unrelated message. Transient.
 # pendingInputTtlMs = 120000
 
+# Status lines shown while a response is being generated. One is picked at random
+# for each exchange and stays until the response's first text or tool call takes
+# its place. A single string counts as a one-entry list; an empty list falls back
+# to the defaults.
+# generatingStatuses = ["Generating response…", "Thinking…", "Working on a response…"]
+
 [scheduler]
 # IANA timezone for cron schedules; defaults to the detected system timezone
 # when unset. An unrecognized zone fails config validation.

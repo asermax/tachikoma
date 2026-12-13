@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vite
 
 import type { AgentManager } from "../src/agent/manager.ts";
 import type { Channel, Exchange } from "../src/channels/types.ts";
-import { Coordinator } from "../src/coordinator.ts";
+import { DEFAULT_GENERATING_STATUSES } from "../src/config/schema.ts";
+import { Coordinator, type CoordinatorOptions } from "../src/coordinator.ts";
 import { type AppDatabase, createDatabase, runMigrations } from "../src/db/index.ts";
 import { KeyValueState } from "../src/db/state.ts";
 import type { InboundMessage } from "../src/domain/message.ts";
@@ -87,11 +88,23 @@ const makeCoordinator = (
   regs: Registrations = createRegistrations(),
   now: () => Date = () => new Date(),
   timezone: string = "UTC",
+  options?: CoordinatorOptions,
 ) => {
   const log = createFakeLog();
   const trunkState = new TrunkState(new KeyValueState(db, "trunk"));
   const events = new EventBus(log);
-  const coordinator = new Coordinator(trunkState, agent, regs, events, log, timezone, now);
+  const coordinator = new Coordinator(
+    trunkState,
+    agent,
+    regs,
+    events,
+    log,
+    timezone,
+    now,
+    undefined,
+    undefined,
+    options,
+  );
 
   return { coordinator, trunkState, events, log };
 };
@@ -1976,5 +1989,456 @@ describe("Coordinator deferred restart (restart_self / upgrade_self)", () => {
     // Only the first exchange ran; "too late" was dropped (the restart broke the loop).
     expect(processed).toEqual(["first"]);
     expect(coordinator.consumeRestartRequest()).toBe(restart);
+  });
+});
+
+/**
+ * Fake session whose `prompt()` drives `subscribe` listeners through a scripted sequence of raw
+ * pi session events (e.g. `agent_start`, retries, text deltas) before resolving or rejecting.
+ */
+const scriptedSession = (
+  script: (emit: (event: unknown) => void, promptText: string) => Promise<void> | void,
+  overrides: Partial<FakeSession> = {},
+): FakeSession => {
+  const listeners = new Set<(event: unknown) => void>();
+
+  return createSession({
+    subscribe: vi.fn((listener: (event: unknown) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }),
+    prompt: vi.fn(async (promptText: string) => {
+      await script((event) => {
+        for (const listener of listeners) listener(event);
+      }, promptText);
+    }),
+    ...overrides,
+  });
+};
+
+describe("generation status", () => {
+  it("always emits a generation status via Coordinator.status() on agent_start even with no prior preparation status", async () => {
+    const session = scriptedSession((emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
+    });
+
+    const { coordinator, events } = makeCoordinator(
+      db,
+      createAgent(session),
+      createRegistrations(),
+      () => new Date(),
+      "UTC",
+      { random: () => 0 },
+    );
+
+    const busStatuses: string[] = [];
+    events.on<{ text: string }>("status", ({ text }) => {
+      busStatuses.push(text);
+    });
+
+    const channelStatuses: string[] = [];
+    let finished = false;
+    coordinator.attachChannel(
+      createChannel({
+        status: vi.fn((text: string) => {
+          channelStatuses.push(text);
+        }),
+        respond: vi.fn(async (exchange: Exchange) => {
+          await drainExchange(exchange);
+          finished = true;
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    coordinator.submit(textMsg("hello"));
+    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+    // Even without boundary/skill preparation, the first entry of DEFAULT_GENERATING_STATUSES fires
+    // through both the EventBus and channel.status().
+    expect(channelStatuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
+    expect(busStatuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
+
+    controller.abort();
+    await loop;
+  });
+
+  it("emits the generation status after prior preparation statuses including middleware and stale-trunk close", async () => {
+    const staleFile = join(dir, "stale-gen.jsonl");
+    await writeFile(staleFile, "");
+
+    const staleSession = createSession({ sessionFile: staleFile });
+    const todaySession = scriptedSession(
+      (emit) => {
+        emit({ type: "agent_start" });
+      },
+      { sessionFile: "/tmp/today-gen.jsonl" },
+    );
+    const agent = {
+      open: vi.fn(async (options?: { sessionFile?: string }) =>
+        options?.sessionFile === staleFile ? staleSession : todaySession,
+      ),
+    } as unknown as AgentManager;
+
+    const regs = createRegistrations();
+    const statuses: string[] = [];
+    regs.inboundMiddleware.push(async (_message, _ctx, next) => {
+      coordinator.status("Starting a new topic");
+      await next();
+    });
+
+    const { coordinator, trunkState } = makeCoordinator(
+      db,
+      agent,
+      regs,
+      () => new Date("2026-06-15T10:00:00Z"),
+      "UTC",
+      { generatingStatuses: ["Crafting reply…"], random: () => 0 },
+    );
+    trunkState.promoteToActive({
+      sessionFile: staleFile,
+      day: "2026-06-14",
+      openedAt: "2026-06-14T10:00:00Z",
+    });
+
+    let finished = false;
+    coordinator.attachChannel(
+      createChannel({
+        status: vi.fn((text: string) => {
+          statuses.push(text);
+        }),
+        respond: vi.fn(async (exchange: Exchange) => {
+          await drainExchange(exchange);
+          finished = true;
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    coordinator.submit(textMsg("good morning"));
+    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+    expect(statuses).toEqual([
+      "Closing yesterday's trunk…",
+      "Starting a new topic",
+      "Crafting reply…",
+    ]);
+
+    controller.abort();
+    await loop;
+  });
+
+  it("picks from configured custom statuses via random, trims entries, drops blanks, and clamps random() === 1", async () => {
+    const picks = [0, 0.5, 1];
+    let pickIndex = 0;
+    const session = scriptedSession((emit) => {
+      emit({ type: "agent_start" });
+    });
+
+    const { coordinator, log } = makeCoordinator(
+      db,
+      createAgent(session),
+      createRegistrations(),
+      () => new Date(),
+      "UTC",
+      {
+        generatingStatuses: ["  Alpha_1…  ", "", "   ", "Beta *2*…", "Gamma…"],
+        random: () => picks[pickIndex++] ?? 0,
+      },
+    );
+
+    const statuses: string[] = [];
+    let exchanges = 0;
+    coordinator.attachChannel(
+      createChannel({
+        status: vi.fn((text: string) => {
+          statuses.push(text);
+        }),
+        respond: vi.fn(async (exchange: Exchange) => {
+          await drainExchange(exchange);
+          exchanges += 1;
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    coordinator.submit(textMsg("one"));
+    coordinator.submit(textMsg("two"));
+    coordinator.submit(textMsg("three"));
+    await vi.waitFor(() => expect(exchanges).toBe(3), { interval: 1 });
+
+    // 0 → first entry, 0.5 → middle entry, 1 → clamped to last entry (never undefined).
+    expect(statuses).toEqual(["Alpha_1…", "Beta *2*…", "Gamma…"]);
+    expect(log.warn).not.toHaveBeenCalled();
+
+    controller.abort();
+    await loop;
+  });
+
+  it("warns at construction and falls back to defaults when generatingStatuses is empty or all blank", async () => {
+    for (const configured of [[], ["", "   "]]) {
+      const session = scriptedSession((emit) => {
+        emit({ type: "agent_start" });
+      });
+
+      const { coordinator, log } = makeCoordinator(
+        db,
+        createAgent(session),
+        createRegistrations(),
+        () => new Date(),
+        "UTC",
+        { generatingStatuses: configured, random: () => 0 },
+      );
+
+      expect(log.warn).toHaveBeenCalledWith(
+        { configured },
+        "no usable generating status line — using the defaults",
+      );
+
+      const statuses: string[] = [];
+      let finished = false;
+      coordinator.attachChannel(
+        createChannel({
+          status: vi.fn((text: string) => {
+            statuses.push(text);
+          }),
+          respond: vi.fn(async (exchange: Exchange) => {
+            await drainExchange(exchange);
+            finished = true;
+          }),
+        }),
+      );
+
+      const controller = new AbortController();
+      const loop = coordinator.run(controller.signal);
+
+      coordinator.submit(textMsg("hi"));
+      await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+      expect(statuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
+
+      controller.abort();
+      await loop;
+    }
+  });
+
+  it("emits once per exchange and does not re-emit on a continued run's second agent_start", async () => {
+    const session = scriptedSession((emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Partial" },
+      });
+      emit({ type: "auto_retry_start" });
+      // pi continues the run after a retry with a second agent_start.
+      emit({ type: "agent_start" });
+      emit({ type: "turn_start" });
+      emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Complete" },
+      });
+    });
+
+    const { coordinator } = makeCoordinator(
+      db,
+      createAgent(session),
+      createRegistrations(),
+      () => new Date(),
+      "UTC",
+      { generatingStatuses: ["Generating response…"] },
+    );
+
+    const statuses: string[] = [];
+    let finished = false;
+    coordinator.attachChannel(
+      createChannel({
+        status: vi.fn((text: string) => {
+          statuses.push(text);
+        }),
+        respond: vi.fn(async (exchange: Exchange) => {
+          await drainExchange(exchange);
+          finished = true;
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    coordinator.submit(textMsg("hi"));
+    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+    expect(statuses).toEqual(["Generating response…"]);
+
+    controller.abort();
+    await loop;
+  });
+
+  it("does not emit a generation status when prompt rejects or ends before agent_start", async () => {
+    const rejectingSession = scriptedSession(() => {
+      throw new Error("no API key");
+    });
+    const commandSession = scriptedSession(() => {
+      // Handled pi extension command (e.g. /reload): resolves with no agent_start.
+    });
+
+    for (const session of [rejectingSession, commandSession]) {
+      const { coordinator } = makeCoordinator(
+        db,
+        createAgent(session),
+        createRegistrations(),
+        () => new Date(),
+        "UTC",
+        { generatingStatuses: ["Generating response…"] },
+      );
+
+      const status = vi.fn();
+      let finished = false;
+      coordinator.attachChannel(
+        createChannel({
+          status,
+          respond: vi.fn(async (exchange: Exchange) => {
+            await drainExchange(exchange);
+            finished = true;
+          }),
+        }),
+      );
+
+      const controller = new AbortController();
+      const loop = coordinator.run(controller.signal);
+
+      coordinator.submit(textMsg("hi"));
+      await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+      expect(status).not.toHaveBeenCalled();
+
+      controller.abort();
+      await loop;
+    }
+  });
+
+  it("does not emit a generation status for handled commands, bare pending-input prompts, or steered messages", async () => {
+    const gate = Promise.withResolvers<void>();
+    const session = scriptedSession(async (emit) => {
+      emit({ type: "agent_start" });
+      await gate.promise;
+    });
+
+    const regs = createRegistrations();
+    regs.inboundMiddleware.push(async (message, _ctx, next) => {
+      if (message.text === "/handled") {
+        message.metadata.handled = true;
+        return;
+      }
+      await next();
+    });
+
+    const { coordinator } = makeCoordinator(
+      db,
+      createAgent(session),
+      regs,
+      () => new Date(),
+      "UTC",
+      { generatingStatuses: ["Generating response…"] },
+    );
+
+    const status = vi.fn();
+    const deliver = vi.fn(async () => {});
+    const exchangeStarted = Promise.withResolvers<void>();
+    let finished = false;
+    coordinator.attachChannel(
+      createChannel({
+        status,
+        deliver,
+        respond: vi.fn(async (exchange: Exchange) => {
+          exchangeStarted.resolve();
+          await drainExchange(exchange);
+          finished = true;
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    // 1. Bare /new enters pending-input (never reaches handle() → no generation status).
+    coordinator.submit(textMsg("/new"));
+    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ immediate: true }));
+    // Cancel pending-input with a handled slash command (short-circuits before streamPrompt).
+    coordinator.submit(textMsg("/handled"));
+    // 2. Real exchange: emits once; a mid-exchange steered message must not emit a second one.
+    coordinator.submit(textMsg("real turn"));
+    await exchangeStarted.promise;
+    coordinator.submit(textMsg("steered redirect"));
+    expect(session.steer).toHaveBeenCalledWith("steered redirect");
+    gate.resolve();
+    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(status).toHaveBeenCalledWith("Generating response…");
+
+    controller.abort();
+    await loop;
+  });
+
+  it("routes the generation status to channel.status() (not shutdownStatus()) for system-origin digests and the final restart turn", async () => {
+    const session = scriptedSession((emit) => {
+      emit({ type: "agent_start" });
+    });
+
+    const { coordinator } = makeCoordinator(
+      db,
+      createAgent(session),
+      createRegistrations(),
+      () => new Date("2026-06-15T10:00:00Z"),
+      "UTC",
+      { generatingStatuses: ["Generating response…"] },
+    );
+    const restart = vi.fn(() => {
+      throw new Error("__restart__");
+    });
+
+    const status = vi.fn();
+    const shutdownStatus = vi.fn(async () => {});
+    let exchanges = 0;
+
+    coordinator.attachChannel(
+      createChannel({
+        status,
+        shutdownStatus,
+        respond: vi.fn(async (exchange: Exchange) => {
+          exchanges += 1;
+          if (exchanges === 1) {
+            // Queue a normal notification for the final turn before the restart.
+            coordinator.requestRestart(restart);
+            coordinator.deliver({ text: "digest before restart", tier: "normal" });
+          }
+          await drainExchange(exchange);
+        }),
+      }),
+    );
+
+    const controller = new AbortController();
+    const loop = coordinator.run(controller.signal);
+
+    // System-origin digest turn (exchange 1) triggers restart + final notification turn (exchange 2).
+    coordinator.submit(
+      textMsg("system digest", { metadata: { origin: "system", boundary: "skip" } }),
+    );
+    await loop;
+
+    expect(exchanges).toBe(2);
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(status).toHaveBeenNthCalledWith(1, "Generating response…");
+    expect(status).toHaveBeenNthCalledWith(2, "Generating response…");
+    expect(shutdownStatus).not.toHaveBeenCalledWith("Generating response…");
   });
 });
