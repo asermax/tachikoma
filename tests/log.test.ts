@@ -2,9 +2,79 @@ import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import pino from "pino";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { componentLogger, createRootLogger, retainedFiles } from "../src/log.ts";
+import {
+  componentLogger,
+  createRootLogger,
+  type Logger,
+  type LogOptions,
+  retainedFiles,
+} from "../src/log.ts";
+
+interface ClosableStream {
+  fd?: number;
+  destroyed?: boolean;
+  destroy?: () => void;
+  once?: (event: string, listener: () => void) => void;
+  off?: (event: string, listener: () => void) => void;
+}
+
+const openLoggers: Logger[] = [];
+
+const makeLogger = async (options: LogOptions): Promise<Logger> => {
+  const logger = await createRootLogger(options);
+  openLoggers.push(logger);
+  return logger;
+};
+
+/**
+ * Closes non-stdio file streams (e.g. `pino-roll`'s SonicBoom destination) so its unref'd
+ * rotation timer stops before per-file temp-dir cleanup removes the log directory.
+ */
+const closeFileStreams = async (logger: Logger): Promise<void> => {
+  const destination = (logger as unknown as Record<symbol, unknown>)[pino.symbols.streamSym] as
+    | (ClosableStream & { streams?: { stream: ClosableStream }[] })
+    | undefined;
+  if (destination == null) return;
+
+  const candidates = Array.isArray(destination.streams)
+    ? destination.streams.map((entry) => entry.stream)
+    : [destination];
+
+  await Promise.all(
+    candidates
+      .filter(
+        (stream) =>
+          typeof stream.fd === "number" &&
+          stream.fd !== 1 &&
+          stream.fd !== 2 &&
+          !stream.destroyed &&
+          typeof stream.destroy === "function",
+      )
+      .map(
+        (stream) =>
+          new Promise<void>((resolve) => {
+            const onDone = (): void => {
+              clearTimeout(timer);
+              stream.off?.("close", onDone);
+              stream.off?.("error", onDone);
+              resolve();
+            };
+            const timer = setTimeout(onDone, 1000);
+            timer.unref();
+            stream.once?.("close", onDone);
+            stream.once?.("error", onDone);
+            stream.destroy?.();
+          }),
+      ),
+  );
+};
+
+afterEach(async () => {
+  await Promise.all(openLoggers.splice(0).map(closeFileStreams));
+});
 
 const tempDir = () => mkdtemp(join(tmpdir(), "tachi-log-"));
 
@@ -13,13 +83,13 @@ const rolledLogs = async (dir: string): Promise<string[]> =>
 
 describe("createRootLogger", () => {
   it("normalizes an uppercase level to lowercase", async () => {
-    const logger = await createRootLogger({ level: "INFO", pretty: false });
+    const logger = await makeLogger({ level: "INFO", pretty: false });
 
     expect(logger.level).toBe("info");
   });
 
   it("builds a pretty stderr logger when pretty is enabled", async () => {
-    const logger = await createRootLogger({ level: "debug", pretty: true });
+    const logger = await makeLogger({ level: "debug", pretty: true });
 
     expect(logger.level).toBe("debug");
     expect(() => logger.info("pretty line")).not.toThrow();
@@ -28,7 +98,7 @@ describe("createRootLogger", () => {
   it("writes a parseable JSON line to a rolled file", async () => {
     const dir = await tempDir();
 
-    const logger = await createRootLogger({
+    const logger = await makeLogger({
       level: "info",
       pretty: false,
       file: { path: join(dir, "tachikoma"), frequency: "daily", retainedFiles: 7 },
@@ -56,7 +126,7 @@ describe("createRootLogger", () => {
     const dir = await tempDir();
 
     // Numeric frequency (ms) drives pino-roll's real timer — no fake timers.
-    const logger = await createRootLogger({
+    const logger = await makeLogger({
       level: "info",
       pretty: false,
       file: { path: join(dir, "tachikoma"), frequency: 60, retainedFiles: 5 },
@@ -79,7 +149,7 @@ describe("createRootLogger", () => {
   it("writes debug entries to the file stream when level is debug", async () => {
     const dir = await tempDir();
 
-    const logger = await createRootLogger({
+    const logger = await makeLogger({
       level: "debug",
       pretty: false,
       file: { path: join(dir, "tachikoma"), frequency: "daily", retainedFiles: 7 },
@@ -109,7 +179,7 @@ describe("createRootLogger", () => {
     const dir = await tempDir();
 
     await expect(
-      createRootLogger({
+      makeLogger({
         level: "info",
         pretty: false,
         file: { path: join(dir, "tachikoma"), frequency, retainedFiles: 7 },
@@ -135,7 +205,7 @@ describe("retainedFiles", () => {
 
 describe("componentLogger", () => {
   it("binds the component name onto a child logger", async () => {
-    const root = await createRootLogger({ level: "info", pretty: false });
+    const root = await makeLogger({ level: "info", pretty: false });
     const child = componentLogger(root, "scheduler");
 
     expect(child.bindings().component).toBe("scheduler");
