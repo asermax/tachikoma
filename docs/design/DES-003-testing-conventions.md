@@ -12,7 +12,7 @@ This document establishes the testing conventions for this repo's stack: vitest 
 
 ### 1. Directory structure
 
-Tests mirror the source layout: extension tests live in `tests/<extension>/<topic>.test.ts`, matching `src/extensions/<extension>/<topic>.ts`; core tests sit at the `tests/` root (`config.test.ts`, `db.test.ts`, `events.test.ts`, `adapter.test.ts`, `smoke.test.ts`). Shared per-area fixtures go in `tests/<extension>/setup.ts` or `helpers.ts` — plain modules imported explicitly, never auto-loaded. A fixture that must run as a process of its own is a script under `tests/<extension>/fixtures/`, shares its contract through the area's `setup.ts`, and is spawned, never imported.
+Tests mirror the source layout: extension tests live in `tests/<extension>/<topic>.test.ts`, matching `src/extensions/<extension>/<topic>.ts`; core tests sit at the `tests/` root (`config.test.ts`, `db.test.ts`, `events.test.ts`, `adapter.test.ts`, `smoke.test.ts`). Shared per-area fixtures go in `tests/<extension>/setup.ts` or `helpers.ts` — plain modules imported explicitly, never auto-loaded. A fixture that must run as a process of its own is a script under `tests/<extension>/fixtures/`, shares its contract through the area's `setup.ts`, and is spawned, never imported. Suite-wide Vitest harness hooks live under `tests/setup/` (`globalSetup` and `setupFiles` wired in `vitest.config.ts`), with subprocess harness fixtures under `tests/setup/fixtures/*.fixture.ts` (outside `tests/**/*.test.ts`, spawned via `tests/setup/fixtures/vitest.config.ts` which inherits the root harness).
 
 Naming: `describe("<function or unit>")` blocks with `it("<behavior in plain prose>")` cases. Import test APIs by name from `vitest` (`describe`, `it`, `expect`, `vi`) — no globals.
 
@@ -59,7 +59,13 @@ Where the unit's job _is_ the external system, test against the real thing, sand
 - **a call on the wire** (`tests/agent/side-run-offline.test.ts`): where the unit's job is what a request carries — a thinking level, a credential, how many requests one attempt makes — run the real pi-ai code against a stubbed `globalThis.fetch` (`vi.stubGlobal`, undone in `vi.unstubAllGlobals()`) that records each body and answers a canned stream or status, over an offline `ModelRuntime` (`modelsPath: null`, `refreshOnCreate: false`) whose isolated `auth.json` holds only fake keys.
 - **pi's own retries** (`tests/agent/shadow-fork-offline.test.ts`): a real session whose stream stand-in fails every request with a message pi retries (`fetch failed`) shows how many requests a turn makes; where a unit must prove that it writes nothing, the case snapshots its own directories — path, modification time and content — before and after.
 - **turn boundaries inside one exchange** (`tests/agent/adapter-offline.test.ts`): a real session whose stream stand-in scripts each request shows what one prompt emits between two assistant turns. To steer inside the running turn, hold the first request open after its text and release it once `session.steer()` was called — pi polls steering only after a turn ends, so the order needs no sleep. To reach the truncated-response recovery, answer with a `length` stop below the model's `maxTokens` and register an inline extension whose `session_before_compact` handler returns a canned compaction, so no summary request reaches the stand-in.
-  Clean up temp dirs in `afterEach` with `rm(dir, { recursive: true, force: true })`.
+
+Temp-directory lifecycle is owned by the Vitest harness rather than individual test files:
+
+- **Run sandbox (`tests/setup/temp-dir-global.ts`, `globalSetup`)**: creates a per-run directory (`run-<pid>-t<ticks>-<rand>` when `/proc/<pid>/stat` is available, `run-<pid>-<rand>` otherwise) inside a namespace directory under the caller's OS temp dir (`tachikoma-test-runs-<uid>` where `process.getuid()` is available, `tachikoma-test-runs` otherwise) and redirects `TMPDIR`, `TMP`, `TEMP`, and `TACHIKOMA_TEST_TMP_ROOT` into it. On startup it sweeps dead, zombie, and PID-reused `run-<pid>-*` orphans while preserving live concurrent runs and unrelated entries ([DES-012](DES-012-namespace-sweep-cleanup.md)). On teardown and `process.on("exit")` it performs best-effort synchronous cleanup of the run root (and removes the namespace directory when empty) without overriding Vitest's exit code; on `SIGINT`/`SIGTERM` it stops verified direct-child workers before removing the run root (any detached grandchild outliving a killed worker is healed on the next run's startup sweep).
+- **Per-file sandbox (`tests/setup/temp-dir-file.ts`, `setupFiles`)**: creates a fresh `file-<pid>-*` subdirectory under `TACHIKOMA_TEST_TMP_ROOT` (falling back to `tmpdir()`), points `TMPDIR`/`TMP`/`TEMP` to it, and restores those variables and removes the subdirectory in `afterAll`.
+
+Tests calling `mkdtemp(join(tmpdir(), ...))` — as well as production `tmpdir()` callers and spawned child processes — land inside this managed sandbox and need no per-test `rm()` boilerplate. Tests that start background timers or file writers inside temp directories (for example `pino-roll` file sinks in `tests/log.test.ts`) close those handles in `afterEach` before per-file teardown removes the directory.
 
 ### 5. No live LLM or network
 
@@ -88,3 +94,4 @@ Tests never call a model or the network. `SideRunner` is always faked through it
 - DES-001: Unified extension API (the seams extensions expose)
 - DES-002: Extension authoring conventions (test placement, validation gates)
 - DES-004: Logging conventions (fake loggers in tests)
+- DES-012: Namespace sweep over tracked creation (dead-PID test-run temp-dir sweep)

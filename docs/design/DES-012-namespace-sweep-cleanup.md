@@ -2,7 +2,7 @@
 
 **Scope**: Project-wide
 **Date**: 2026-08-30
-**Last Updated**: 2026-08-30
+**Last Updated**: 2026-12-13
 
 ## Pattern
 
@@ -59,8 +59,9 @@ await side.run({ ..., cleanupInstruction })                       // ❌ agent-s
 
 ## Related
 
+- See also: [DES-003](DES-003-testing-conventions.md) — Vitest harness temp-directory sandbox using a per-user namespace sweep for crashed test runs
 - See also: [DES-006](DES-006-state-based-migration-detection.md) — derive work/state from observation, not tracked flags (this DES is its cleanup instance)
 - See also: [DES-013](DES-013-markdown-wiki-store.md) — the empty-page sweep is the wiki store's hygiene instance
 - Pattern rule: [DES-002](DES-002-extension-authoring.md) — the shared markdown sweep lives in the neutral `src/util/markdown-store.ts`
 - Related feature: [skill-evolution](../feature-designs/skill-evolution.md) — the "host-side `finally` sweep" decision
-- Implementation: `src/extensions/skill-evolution/verify.ts` (`sweepProposalArtifacts`), `src/util/markdown-store.ts` (`sweepEmptyMarkdown`)
+- Implementation: `src/extensions/skill-evolution/verify.ts` (`sweepProposalArtifacts`), `src/util/markdown-store.ts` (`sweepEmptyMarkdown`), `tests/setup/temp-dir-global.ts` (`sweepDeadRunDirs`, pairing per-user namespace ownership with PID + `/proc/<pid>/stat` start-time identity so concurrent live runs share the namespace safely)
