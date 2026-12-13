@@ -1,3 +1,6 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { type Bot, GrammyError, HttpError } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -161,7 +164,7 @@ const makeChannel = (overrides: Partial<TelegramChannelOptions> = {}) => {
     allowMedia: false,
     pushNotifications: false,
     pushNotificationMinSeconds: 0,
-    mediaDir: "/tmp/media",
+    mediaDir: join(tmpdir(), "media-test"),
     stop,
     store,
     multiSelects,
@@ -2272,7 +2275,6 @@ describe("media handling", () => {
 
     const { channel, runtime, submit, dispatchMessage } = makeChannel({
       allowMedia: true,
-      mediaDir: "/tmp/tachi-media-test",
     });
     await channel.start(runtime);
 
@@ -2291,7 +2293,6 @@ describe("media handling", () => {
 
     const { channel, runtime, dispatchMessage } = makeChannel({
       allowMedia: true,
-      mediaDir: "/tmp/tachi-media-test",
     });
     await channel.start(runtime);
 
@@ -2310,7 +2311,6 @@ describe("media handling", () => {
 
     const { channel, runtime, api, submit, dispatchMessage } = makeChannel({
       allowMedia: true,
-      mediaDir: "/tmp/tachi-media-test",
     });
     await channel.start(runtime);
 
@@ -2346,7 +2346,6 @@ describe("media handling", () => {
 
     const { channel, runtime, submit, calls, dispatchMessage } = makeChannel({
       allowMedia: true,
-      mediaDir: "/tmp/tachi-media-test",
     });
     await channel.start(runtime);
 
@@ -2368,7 +2367,6 @@ describe("media handling", () => {
 
     const { channel, runtime, api, dispatchMessage } = makeChannel({
       allowMedia: true,
-      mediaDir: "/tmp/tachi-media-test",
     });
     api.sendMessage.mockRejectedValueOnce(new Error("send failed"));
     await channel.start(runtime);
