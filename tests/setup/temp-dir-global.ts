@@ -20,7 +20,31 @@ const RUN_NAMESPACE_PREFIX = "tachikoma-test-runs";
 // Node's `mkdtemp` random suffix contains no `-`, so the optional `t<ticks>-` tag is unambiguous.
 const RUN_DIR_PATTERN = /^run-(\d+)-(?:t(\d+)-)?/;
 const FILE_DIR_PATTERN = /^file-(\d+)-/;
-const ENV_KEYS = ["TMPDIR", "TMP", "TEMP", TEST_TMP_ROOT_ENV] as const;
+/** The variables `os.tmpdir()` reads; the per-file setup redirects the same three. */
+export const TEMP_ENV_KEYS = ["TMPDIR", "TMP", "TEMP"] as const;
+const ENV_KEYS = [...TEMP_ENV_KEYS, TEST_TMP_ROOT_ENV] as const;
+
+/**
+ * Points each of `keys` at `dir` and returns a function that restores the previous values.
+ * An unset key is deleted rather than assigned `undefined`, which `process.env` would store
+ * as the string `"undefined"`.
+ */
+export const redirectEnv = (
+  env: NodeJS.ProcessEnv,
+  keys: readonly string[],
+  dir: string,
+): (() => void) => {
+  const previous = keys.map((key) => [key, env[key]] as const);
+  for (const key of keys) {
+    env[key] = dir;
+  }
+  return () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  };
+};
 
 /** Linux `/proc/<pid>/stat` fields needed for ownership, zombie, and PID-reuse checks. */
 export interface ProcStat {
@@ -149,9 +173,10 @@ export interface StopWorkersDeps {
 
 /**
  * Terminates active direct-child Vitest workers recorded as `file-<pid>-*` under `runRoot`.
- * Called only when the Vitest main process exits via `SIGINT`/`SIGTERM`: Vitest's own watchdog
- * kills workers after the main process disconnects, leaving a window where a live worker's
- * `mkdir({ recursive: true })` can recreate `runRoot` after `process.on("exit")` removes it.
+ * Runs from the `process.on("exit")` handler: Vitest exits on `SIGINT`/`SIGTERM` or an unhandled
+ * rejection without the globalSetup teardown or a pool close, and its own watchdog kills workers
+ * only after the main process is gone — a live worker's `mkdir({ recursive: true })` could
+ * otherwise recreate `runRoot` after the exit handler removes it.
  *
  * Under `--pool=threads`, worker threads share `process.pid`, so `file-<selfPid>-*` is skipped
  * intentionally — worker threads terminate automatically with the main process.
@@ -244,22 +269,11 @@ const createRunDirWithRetry = (
   throw new Error(`Failed to create test temp root under ${namespaceDir}`);
 };
 
-const restoreEnv = (
-  env: NodeJS.ProcessEnv,
-  snapshot: Record<(typeof ENV_KEYS)[number], string | undefined>,
-): void => {
-  for (const key of ENV_KEYS) {
-    const prev = snapshot[key];
-    if (prev === undefined) delete env[key];
-    else env[key] = prev;
-  }
-};
-
 /**
  * Creates a per-run temp directory under `<baseTmpDir>/tachikoma-test-runs[-<uid>]/`,
  * sweeps dead-PID orphans, redirects `TMPDIR`/`TMP`/`TEMP` (+ `TACHIKOMA_TEST_TMP_ROOT`),
- * registers synchronous `exit` cleanup (including signal-path worker shutdown), and returns
- * a Vitest `globalSetup` teardown function.
+ * registers a synchronous `exit` handler that stops leftover workers and cleans up, and
+ * returns a Vitest `globalSetup` teardown function.
  */
 export const createRunTempSandbox = (options: RunTempSandboxOptions = {}): (() => void) => {
   const env = options.env ?? process.env;
@@ -279,36 +293,9 @@ export const createRunTempSandbox = (options: RunTempSandboxOptions = {}): (() =
     exclude: basename(runRoot),
   });
 
-  const prevEnv: Record<(typeof ENV_KEYS)[number], string | undefined> = {
-    TMPDIR: env.TMPDIR,
-    TMP: env.TMP,
-    TEMP: env.TEMP,
-    [TEST_TMP_ROOT_ENV]: env[TEST_TMP_ROOT_ENV],
-  };
-
-  for (const key of ENV_KEYS) {
-    env[key] = runRoot;
-  }
-
-  let interrupted = false;
-  const markInterrupted = (): void => {
-    interrupted = true;
-  };
-  process.once("SIGINT", markInterrupted);
-  process.once("SIGTERM", markInterrupted);
+  const restoreEnv = redirectEnv(env, ENV_KEYS, runRoot);
 
   const cleanupSync = (): void => {
-    if (interrupted) {
-      try {
-        stopActiveWorkers(runRoot, {
-          selfPid: pid,
-          isAlive: isProcessAlive,
-          readProcStat: getProcStat,
-        });
-      } catch {
-        // Best-effort; never mask Vitest's exit code.
-      }
-    }
     try {
       rmSync(runRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     } catch {
@@ -322,14 +309,21 @@ export const createRunTempSandbox = (options: RunTempSandboxOptions = {}): (() =
   };
 
   const onExit = (): void => {
+    try {
+      stopActiveWorkers(runRoot, {
+        selfPid: pid,
+        isAlive: isProcessAlive,
+        readProcStat: getProcStat,
+      });
+    } catch {
+      // Best-effort; never mask Vitest's exit code.
+    }
     cleanupSync();
   };
   process.on("exit", onExit);
 
   return () => {
-    process.off("SIGINT", markInterrupted);
-    process.off("SIGTERM", markInterrupted);
-    restoreEnv(env, prevEnv);
+    restoreEnv();
     cleanupSync();
     // Vitest invokes globalSetup teardown before `pool.close()`; retain `onExit` only if
     // `runRoot` survived teardown (e.g. a lingering worker handle), avoiding listener leaks

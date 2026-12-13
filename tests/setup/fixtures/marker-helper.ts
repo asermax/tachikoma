@@ -13,11 +13,9 @@ export interface FileRunRecord {
   priorDirsStillPresent: string[];
 }
 
-export const recordFileRun = (file: string): FileRunRecord => {
-  const markerPath = process.env[FIXTURE_MARKER_ENV];
-  if (!markerPath) throw new Error(`${FIXTURE_MARKER_ENV} must be set`);
-
-  const prior: FileRunRecord[] = existsSync(markerPath)
+/** Every record appended to `markerPath` so far, in order; a missing marker means none. */
+export const readFileRunRecords = (markerPath: string): FileRunRecord[] =>
+  existsSync(markerPath)
     ? readFileSync(markerPath, "utf8")
         .trim()
         .split("\n")
@@ -25,7 +23,13 @@ export const recordFileRun = (file: string): FileRunRecord => {
         .map((line) => JSON.parse(line) as FileRunRecord)
     : [];
 
-  const priorDirsStillPresent = prior.map((entry) => entry.tmpdir).filter((dir) => existsSync(dir));
+export const recordFileRun = (file: string): void => {
+  const markerPath = process.env[FIXTURE_MARKER_ENV];
+  if (!markerPath) throw new Error(`${FIXTURE_MARKER_ENV} must be set`);
+
+  const priorDirsStillPresent = readFileRunRecords(markerPath)
+    .map((entry) => entry.tmpdir)
+    .filter((dir) => existsSync(dir));
 
   const currentTmp = tmpdir();
   const created = mkdtempSync(join(currentTmp, `tachi-${file}-`));
@@ -38,5 +42,4 @@ export const recordFileRun = (file: string): FileRunRecord => {
     priorDirsStillPresent,
   };
   appendFileSync(markerPath, `${JSON.stringify(record)}\n`, "utf8");
-  return record;
 };

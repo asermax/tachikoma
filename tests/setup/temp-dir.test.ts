@@ -1,4 +1,5 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -12,7 +13,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
-import { FIXTURE_MARKER_ENV, type FileRunRecord } from "./fixtures/marker-helper.ts";
+import {
+  FIXTURE_MARKER_ENV,
+  type FileRunRecord,
+  readFileRunRecords,
+} from "./fixtures/marker-helper.ts";
 import {
   createRunTempSandbox,
   namespaceName,
@@ -25,6 +30,14 @@ import {
 const VITEST_ENTRY = resolve("node_modules/vitest/vitest.mjs");
 const FIXTURE_CONFIG = resolve("tests/setup/fixtures/vitest.config.ts");
 
+/** An empty stand-in for the OS temp dir, outside every sandbox a nested run creates. */
+const isolatedSysTmp = (prefix: string): { outer: string; isolatedTmp: string } => {
+  const outer = mkdtempSync(join(tmpdir(), prefix));
+  const isolatedTmp = join(outer, "sys-tmp");
+  mkdirSync(isolatedTmp);
+  return { outer, isolatedTmp };
+};
+
 const cleanChildEnv = (isolatedTmpDir: string, markerPath?: string): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: isolatedTmpDir };
   delete env.TMP;
@@ -35,25 +48,34 @@ const cleanChildEnv = (isolatedTmpDir: string, markerPath?: string): NodeJS.Proc
   return env;
 };
 
-const runFixtureVitest = (
-  args: string[],
-  isolatedTmpDir: string,
-  markerPath?: string,
-): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+interface NestedRunOptions {
+  args: string[];
+  isolatedTmpDir: string;
+  /** Vitest config to run: the fixture config unless a case brings its own. */
+  config?: string;
+  markerPath?: string;
+  /** Sees the accumulated stdout as it arrives; a case interrupts the child from here. */
+  onStdout?: (stdout: string, child: ChildProcess) => void;
+}
+
+const runNestedVitest = ({
+  args,
+  isolatedTmpDir,
+  config = FIXTURE_CONFIG,
+  markerPath,
+  onStdout,
+}: NestedRunOptions): Promise<{ code: number | null; stdout: string; stderr: string }> =>
   new Promise((resolvePromise, reject) => {
-    const child = spawn(
-      process.execPath,
-      [VITEST_ENTRY, "run", "--config", FIXTURE_CONFIG, ...args],
-      {
-        cwd: process.cwd(),
-        env: cleanChildEnv(isolatedTmpDir, markerPath),
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+    const child = spawn(process.execPath, [VITEST_ENTRY, "run", "--config", config, ...args], {
+      cwd: process.cwd(),
+      env: cleanChildEnv(isolatedTmpDir, markerPath),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
+      onStdout?.(stdout, child);
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
@@ -139,7 +161,6 @@ describe("stopActiveWorkers", () => {
 
     stopActiveWorkers(runRoot, {
       selfPid: 500,
-      platform: "linux",
       readPpid: (pid) => (pid === 501 ? 500 : 1),
       kill: (pid, sig) => {
         killed.push([pid, sig]);
@@ -185,8 +206,6 @@ describe("createRunTempSandbox", () => {
     };
 
     const exitBefore = process.listenerCount("exit");
-    const sigintBefore = process.listenerCount("SIGINT");
-    const sigtermBefore = process.listenerCount("SIGTERM");
 
     const teardown = createRunTempSandbox({
       baseTmpDir: base,
@@ -207,14 +226,46 @@ describe("createRunTempSandbox", () => {
 
     expect(existsSync(runRoot)).toBe(false);
     expect(readdirSync(base)).toEqual([]);
-    expect(env.TMPDIR).toBe("/original/tmp");
-    expect(env.TMP).toBeUndefined();
-    expect(env.TEMP).toBeUndefined();
-    expect(env[TEST_TMP_ROOT_ENV]).toBe("/stale/override");
+    // `toStrictEqual`: a key that was unset must be deleted, not left holding `undefined`.
+    expect(env).toStrictEqual({ TMPDIR: "/original/tmp", [TEST_TMP_ROOT_ENV]: "/stale/override" });
     expect(process.listenerCount("exit")).toBe(exitBefore);
-    expect(process.listenerCount("SIGINT")).toBe(sigintBefore);
-    expect(process.listenerCount("SIGTERM")).toBe(sigtermBefore);
   });
+
+  // AC3 reaches the same handler through a real signal, but whether a worker that was NOT stopped
+  // recreates the run root in time is a race; this case calls the handler directly.
+  it.skipIf(process.platform === "win32")(
+    "stops verified direct-child workers and removes the run root from the exit handler",
+    async () => {
+      const base = mkdtempSync(join(tmpdir(), "sandbox-exit-"));
+      const env: NodeJS.ProcessEnv = {};
+      // Stands in for a forked Vitest worker: a real direct child whose `file-<pid>-*` directory
+      // is what `temp-dir-file.ts` would have created.
+      const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      const workerExit = once(worker, "exit");
+      const listenersBefore = process.listeners("exit");
+
+      const teardown = createRunTempSandbox({ baseTmpDir: base, pid: process.pid, uid: 111, env });
+      try {
+        const runRoot = env.TMPDIR as string;
+        mkdirSync(join(runRoot, `file-${worker.pid}-worker`));
+        const onExit = process
+          .listeners("exit")
+          .find((listener) => !listenersBefore.includes(listener));
+        expect(onExit).toBeDefined();
+
+        (onExit as () => void)();
+        expect(await workerExit).toEqual([null, "SIGKILL"]);
+        expect(existsSync(runRoot)).toBe(false);
+        expect(readdirSync(base)).toEqual([]);
+      } finally {
+        worker.kill("SIGKILL");
+        await workerExit.catch(() => undefined);
+        teardown();
+      }
+    },
+  );
 
   it("retries run-dir creation when a concurrent sibling removes the empty namespace before mkdtemp", () => {
     const base = mkdtempSync(join(tmpdir(), "sandbox-race-"));
@@ -265,12 +316,14 @@ describe("createRunTempSandbox", () => {
 
 describe("Vitest temp-dir harness integration", () => {
   it("AC1: routes passing tests and proposalTmpDir into the run namespace and leaves the original TMPDIR empty", async () => {
-    const outer = mkdtempSync(join(tmpdir(), "ac1-"));
-    const isolatedTmp = join(outer, "sys-tmp");
+    const { outer, isolatedTmp } = isolatedSysTmp("ac1-");
     const marker = join(outer, "marker.json");
-    mkdirSync(isolatedTmp);
 
-    const result = await runFixtureVitest(["pass.fixture.ts"], isolatedTmp, marker);
+    const result = await runNestedVitest({
+      args: ["pass.fixture.ts"],
+      isolatedTmpDir: isolatedTmp,
+      markerPath: marker,
+    });
 
     expect(result.code, result.stderr || result.stdout).toBe(0);
     const recorded = JSON.parse(readFileSync(marker, "utf8")) as {
@@ -289,11 +342,12 @@ describe("Vitest temp-dir harness integration", () => {
   }, 30_000);
 
   it("AC2: cleans up all temp dirs after failing tests (including un-restored fake timers) and throwing beforeAll", async () => {
-    const outer = mkdtempSync(join(tmpdir(), "ac2-"));
-    const isolatedTmp = join(outer, "sys-tmp");
-    mkdirSync(isolatedTmp);
+    const { isolatedTmp } = isolatedSysTmp("ac2-");
 
-    const result = await runFixtureVitest(["fail.fixture.ts"], isolatedTmp);
+    const result = await runNestedVitest({
+      args: ["fail.fixture.ts"],
+      isolatedTmpDir: isolatedTmp,
+    });
 
     expect(result.code).not.toBe(0);
     expect(readdirSync(isolatedTmp)).toEqual([]);
@@ -305,56 +359,32 @@ describe("Vitest temp-dir harness integration", () => {
   ])(
     "AC3: cleans up all temp dirs when interrupted mid-run by $signal",
     async ({ signal, expectedCode }) => {
-      const outer = mkdtempSync(join(tmpdir(), `ac3-${signal}-`));
-      const isolatedTmp = join(outer, "sys-tmp");
-      mkdirSync(isolatedTmp);
+      const { isolatedTmp } = isolatedSysTmp(`ac3-${signal}-`);
 
-      const child = spawn(
-        process.execPath,
-        [
-          VITEST_ENTRY,
-          "run",
-          "--config",
-          FIXTURE_CONFIG,
-          "--silent=false",
-          "signal-hammer.fixture.ts",
-        ],
-        {
-          cwd: process.cwd(),
-          env: cleanChildEnv(isolatedTmp),
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-
-      let stdout = "";
-      let stderr = "";
       let signalled = false;
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-        stderr += chunk;
-      });
-
-      const code = await new Promise<number | null>((resolvePromise, reject) => {
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-          stdout += chunk;
+      const result = await runNestedVitest({
+        args: ["--silent=false", "signal-hammer.fixture.ts"],
+        isolatedTmpDir: isolatedTmp,
+        onStdout: (stdout, child) => {
           if (!signalled && stdout.includes("READY_FOR_SIGNAL")) {
             signalled = true;
             child.kill(signal);
           }
-        });
-        child.on("error", reject);
-        child.on("close", resolvePromise);
+        },
       });
 
-      expect(signalled, `worker never signalled readiness:\n${stdout}\n${stderr}`).toBe(true);
-      expect(code).toBe(expectedCode);
+      expect(
+        signalled,
+        `worker never signalled readiness:\n${result.stdout}\n${result.stderr}`,
+      ).toBe(true);
+      expect(result.code).toBe(expectedCode);
       expect(readdirSync(isolatedTmp)).toEqual([]);
     },
     30_000,
   );
 
   it("AC4: sweeps dead and PID-reused orphans while preserving live concurrent runs and unrelated entries", async () => {
-    const outer = mkdtempSync(join(tmpdir(), "ac4-"));
-    const isolatedTmp = join(outer, "sys-tmp");
+    const { outer, isolatedTmp } = isolatedSysTmp("ac4-");
     const ns = join(isolatedTmp, namespaceName());
     mkdirSync(ns, { recursive: true });
 
@@ -376,7 +406,13 @@ describe("Vitest temp-dir harness integration", () => {
     const unrelated = "unrelated-entry";
     mkdirSync(join(ns, unrelated));
 
-    const result = await runFixtureVitest(["pass.fixture.ts"], isolatedTmp);
+    // The criterion only needs a nested run that boots the harness and finishes; `pass.fixture.ts`
+    // would load the pi SDK through `proposalTmpDir` for nothing.
+    const result = await runNestedVitest({
+      args: ["file-a.fixture.ts"],
+      isolatedTmpDir: isolatedTmp,
+      markerPath: join(outer, "marker.jsonl"),
+    });
 
     expect(result.code, result.stderr || result.stdout).toBe(0);
     expect(readdirSync(ns).sort()).toEqual([liveDir, unrelated].sort());
@@ -389,24 +425,18 @@ describe("Vitest temp-dir harness integration", () => {
   ])(
     "AC5: isolates per-file tmpdir and eagerly cleans up between files under $mode",
     async ({ mode, extraArgs }) => {
-      const outer = mkdtempSync(join(tmpdir(), `ac5-${mode}-`));
-      const isolatedTmp = join(outer, "sys-tmp");
+      const { outer, isolatedTmp } = isolatedSysTmp(`ac5-${mode}-`);
       const marker = join(outer, "file-records.jsonl");
-      mkdirSync(isolatedTmp);
 
-      const result = await runFixtureVitest(
-        ["--no-file-parallelism", ...extraArgs, "file-a.fixture.ts", "file-b.fixture.ts"],
-        isolatedTmp,
-        marker,
-      );
+      const result = await runNestedVitest({
+        args: ["--no-file-parallelism", ...extraArgs, "file-a.fixture.ts", "file-b.fixture.ts"],
+        isolatedTmpDir: isolatedTmp,
+        markerPath: marker,
+      });
 
       expect(result.code, result.stderr || result.stdout).toBe(0);
 
-      const records = readFileSync(marker, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as FileRunRecord);
-
+      const records = readFileRunRecords(marker);
       expect(records).toHaveLength(2);
       const [first, second] = records as [FileRunRecord, FileRunRecord];
       expect([first.file, second.file].sort()).toEqual(["file-a", "file-b"]);
@@ -425,11 +455,9 @@ describe("Vitest temp-dir harness integration", () => {
   );
 
   it("AC5: restores TMPDIR/TMP/TEMP in setupFiles afterAll so --no-isolate works even without globalSetup", async () => {
-    const outer = mkdtempSync(join(tmpdir(), "ac5-file-only-"));
-    const isolatedTmp = join(outer, "sys-tmp");
+    const { outer, isolatedTmp } = isolatedSysTmp("ac5-file-only-");
     const marker = join(outer, "file-only-records.jsonl");
     const setupOnlyConfig = join(outer, "vitest.config.mjs");
-    mkdirSync(isolatedTmp);
 
     const setupFilePath = resolve("tests/setup/temp-dir-file.ts");
     writeFileSync(
@@ -438,42 +466,15 @@ describe("Vitest temp-dir harness integration", () => {
       "utf8",
     );
 
-    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
-      (resolvePromise, reject) => {
-        const child = spawn(
-          process.execPath,
-          [
-            VITEST_ENTRY,
-            "run",
-            "--config",
-            setupOnlyConfig,
-            "--no-isolate",
-            "--no-file-parallelism",
-          ],
-          {
-            cwd: process.cwd(),
-            env: cleanChildEnv(isolatedTmp, marker),
-            stdio: ["ignore", "pipe", "pipe"],
-          },
-        );
-        let stdout = "";
-        let stderr = "";
-        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-          stdout += chunk;
-        });
-        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-          stderr += chunk;
-        });
-        child.on("error", reject);
-        child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
-      },
-    );
+    const result = await runNestedVitest({
+      args: ["--no-isolate", "--no-file-parallelism"],
+      config: setupOnlyConfig,
+      isolatedTmpDir: isolatedTmp,
+      markerPath: marker,
+    });
 
     expect(result.code, result.stderr || result.stdout).toBe(0);
-    const records = readFileSync(marker, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as FileRunRecord);
+    const records = readFileRunRecords(marker);
     expect(records).toHaveLength(2);
     expect(records[0]?.priorDirsStillPresent).toEqual([]);
     expect(records[1]?.priorDirsStillPresent).toEqual([]);

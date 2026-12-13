@@ -56,6 +56,7 @@ await side.run({ ..., cleanupInstruction })                       // ❌ agent-s
 
 - **Retention-by-age sweeps** (one-shot task retention, transcript pruning) are a different pattern: they need timestamps and a policy window, not ownership. Do not force them into this shape.
 - A **user-created item inside the namespace** is deleted with everything else — that is why the namespace must be documented as feature-owned, not silently assumed.
+- A **namespace shared by concurrent live runs** (the per-user `tachikoma-test-runs-<uid>/` test sandbox) cannot be swept whole: `sweepDeadRunDirs` filters by owner instead, removing only `run-<pid>-*` entries whose recorded owner — a PID paired with its `/proc/<pid>/stat` start time — is gone, so live siblings and unrelated entries survive.
 
 ## Related
 
