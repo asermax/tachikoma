@@ -2990,6 +2990,24 @@ describe("lazy renderer and preparation handoff", () => {
       ]);
     }
 
+    // 1b. A text-only header on a turn with no text: the lead-in is kept and carries the header.
+    {
+      const { channel, runtime, calls } = makeChannel();
+      await channel.start(runtime);
+
+      channel.status("Generating response…");
+      await channel.respond({
+        message: textMessage("telegram", "hi"),
+        events: stream([{ kind: "result", stopReason: "done" }]),
+        header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
+      });
+
+      expect(calls.filter((call) => call.type !== "action")).toEqual([
+        { type: "send", text: "Generating response…" },
+        { type: "edit", messageId: 1, text: rendered("_📌 Checkpoint set — parked_") },
+      ]);
+    }
+
     // 2. Reaction-bearing header renders no text header prefix and applies emoji after finalize.
     {
       const { channel, runtime, api, calls } = makeChannel();
