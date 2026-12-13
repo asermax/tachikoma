@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,28 +10,30 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
-  createAgentSession,
-  DefaultResourceLoader,
   type ExtensionFactory,
-  type SessionBeforeCompactEvent,
   SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { Bot } from "grammy";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentManager } from "../../src/agent/manager.ts";
 import { Coordinator } from "../../src/coordinator.ts";
+import { appState } from "../../src/db/core-schema.ts";
 import { type AppDatabase, createDatabase, runMigrations } from "../../src/db/index.ts";
 import { KeyValueState } from "../../src/db/state.ts";
 import { textMessage } from "../../src/domain/message.ts";
 import { EventBus } from "../../src/events.ts";
 import { createRegistrations } from "../../src/extensions/registrations.ts";
-import { TelegramChannel } from "../../src/extensions/telegram/channel.ts";
-import { MultiSelectRegistry } from "../../src/extensions/telegram/multiselect.ts";
 import { TrunkState } from "../../src/sessions/trunk.ts";
-import { type OfflineRuntime, offlineRuntime } from "../agent/helpers.ts";
+import {
+  cannedCompaction,
+  type OfflineRuntime,
+  offlineCatalogModel,
+  offlineRuntime,
+  openOfflineSession,
+  ZERO_USAGE,
+} from "../agent/helpers.ts";
 import { fakeLogger } from "../git/helpers.ts";
+import { createTestChannel, messageCalls } from "./helpers.ts";
 
 /**
  * End-to-end preparation → generation status → response handoff on pi's real session machinery,
@@ -44,24 +46,6 @@ import { fakeLogger } from "../git/helpers.ts";
  * before its first token so assertions inspect the exact on-screen Telegram message during
  * generation without wall-clock sleeps.
  */
-
-const MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
-
-const ZERO_USAGE: Usage = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, total: 0 },
-};
-
-interface RecordedCall {
-  type: "send" | "edit" | "delete";
-  messageId: number;
-  text?: string;
-  other?: unknown;
-}
 
 interface ScriptedReply {
   text: string;
@@ -134,124 +118,42 @@ const scriptedProvider = (
   };
 };
 
-const makeRecordingTelegram = (pushNotifications: boolean) => {
-  const calls: RecordedCall[] = [];
-  let nextId = 0;
-
-  const api = {
-    sendMessage: vi.fn(async (_chat: number, text: string, other?: unknown) => {
-      nextId += 1;
-      calls.push({ type: "send", messageId: nextId, text, other });
-      return { message_id: nextId };
-    }),
-    editMessageText: vi.fn(
-      async (_chat: number, messageId: number, text: string, other?: unknown) => {
-        calls.push({ type: "edit", messageId, text, other });
-        return true;
-      },
-    ),
-    deleteMessage: vi.fn(async (_chat: number, messageId: number) => {
-      calls.push({ type: "delete", messageId });
-      return true;
-    }),
-    sendChatAction: vi.fn(async () => true),
-    setMyCommands: vi.fn(async () => true),
-    copyMessage: vi.fn(async () => ({ message_id: ++nextId })),
-    getFile: vi.fn(async () => ({ file_path: "" })),
-    editMessageReplyMarkup: vi.fn(async () => true),
-    pinChatMessage: vi.fn(async () => true),
-    unpinChatMessage: vi.fn(async () => true),
-    setMessageReaction: vi.fn(async () => true),
-  };
-
-  const bot = {
-    api,
-    token: "test-token",
-    on: () => {},
-    catch: () => {},
-    init: async () => {},
-    start: async () => {},
-    isRunning: () => false,
-    stop: async () => {},
-  } as unknown as Bot;
-
-  const channel = new TelegramChannel(bot, {
-    chatId: 42,
-    allowMedia: false,
-    pushNotifications,
-    pushNotificationMinSeconds: 60,
-    collapseIntensiveWork: false,
-    intensiveWorkThreshold: 4,
-    mediaDir: "/tmp/unused",
-    stop: async () => {},
-    store: { record: () => {}, resolve: () => null, isConversationBottom: () => false },
-    multiSelects: new MultiSelectRegistry(),
-    currentRouting: () => null,
-  });
-
-  return { channel, calls, api };
-};
-
 let runtime: OfflineRuntime;
 let model: Model<Api>;
+let suiteDir: string;
+let db: AppDatabase;
+let caseDir: string;
+let caseIndex = 0;
 const openSessions: AgentSession[] = [];
-const openDbs: AppDatabase[] = [];
-const tempDirs: string[] = [];
+const stopLoops: Array<() => Promise<void>> = [];
 
 const openPersistedSession = async (options: {
-  caseDir: string;
   replies: readonly ScriptedReply[];
   extensionFactories?: ExtensionFactory[];
   compaction?: { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
 }): Promise<AgentSession> => {
-  const settings = SettingsManager.inMemory({
-    retry: { enabled: false },
-    ...(options.compaction != null ? { compaction: options.compaction } : {}),
-  });
-  const loader = new DefaultResourceLoader({
-    cwd: options.caseDir,
-    agentDir: runtime.dir,
-    settingsManager: settings,
-    extensionFactories: options.extensionFactories ?? [],
-    noExtensions: true,
-    noSkills: true,
-    noContextFiles: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    systemPromptOverride: () => "You are a test assistant.",
-  });
-  await loader.reload();
-
-  const { session } = await createAgentSession({
-    cwd: options.caseDir,
-    agentDir: runtime.dir,
+  const session = await openOfflineSession({
+    runtime,
     model,
-    tools: [],
-    resourceLoader: loader,
-    sessionManager: SessionManager.create(options.caseDir, options.caseDir),
-    settingsManager: settings,
-    modelRuntime: runtime.runtime,
+    cwd: caseDir,
+    streamFunction: scriptedProvider(options.replies),
+    sessionManager: SessionManager.create(caseDir, caseDir),
+    settings: {
+      retry: { enabled: false },
+      ...(options.compaction != null ? { compaction: options.compaction } : {}),
+    },
+    extensionFactories: options.extensionFactories,
   });
-  await session.bindExtensions({});
-
-  session.agent.streamFunction = scriptedProvider(options.replies);
   openSessions.push(session);
   return session;
 };
 
-const setupCoordinator = async (
+const startCoordinator = async (
   session: AgentSession,
   generatingStatuses: readonly string[],
   pushNotifications = true,
 ) => {
-  const caseDir = await mkdtemp(join(tmpdir(), "tachi-tg-offline-"));
-  tempDirs.push(caseDir);
-
   const log = fakeLogger();
-  const db = createDatabase(join(caseDir, "test.db"), log);
-  runMigrations(db, log);
-  openDbs.push(db);
-
   const trunkState = new TrunkState(new KeyValueState(db, "trunk", log));
   const regs = createRegistrations();
   const events = new EventBus(log);
@@ -262,35 +164,58 @@ const setupCoordinator = async (
     random: () => 0,
   });
 
-  const { channel, calls } = makeRecordingTelegram(pushNotifications);
+  const { channel, calls, api } = createTestChannel(
+    {
+      pushNotifications,
+      pushNotificationMinSeconds: 60,
+      collapseIntensiveWork: false,
+      intensiveWorkThreshold: 4,
+      currentRouting: () => null,
+    },
+    log,
+  );
   coordinator.attachChannel(channel);
   await channel.start({ log, submit: (msg) => coordinator.submit(msg) });
 
-  return { coordinator, regs, events, channel, calls, caseDir };
+  const controller = new AbortController();
+  const loop = coordinator.run(controller.signal);
+  stopLoops.push(async () => {
+    controller.abort();
+    await loop;
+  });
+
+  return { coordinator, regs, calls, api };
 };
 
 describe("Coordinator + TelegramChannel offline handoff on real pi session", () => {
   beforeAll(async () => {
     runtime = await offlineRuntime({ anthropic: { type: "api_key", key: "test" } });
-    const resolved = runtime.runtime.getModel(MODEL.provider, MODEL.id);
-    if (resolved == null) {
-      throw new Error(`pi's built-in catalog has no ${MODEL.provider}/${MODEL.id}`);
-    }
-    model = resolved;
+    model = offlineCatalogModel(runtime);
+    suiteDir = await mkdtemp(join(tmpdir(), "tachi-tg-offline-"));
+    const log = fakeLogger();
+    db = createDatabase(join(suiteDir, "test.db"), log);
+    runMigrations(db, log);
   });
 
-  afterAll(() => runtime.dispose());
+  beforeEach(async () => {
+    caseIndex += 1;
+    caseDir = join(suiteDir, `case-${caseIndex}`);
+    await mkdir(caseDir, { recursive: true });
+  });
 
   afterEach(async () => {
+    for (const stop of stopLoops.splice(0)) await stop();
     for (const session of openSessions.splice(0)) session.dispose();
-    for (const db of openDbs.splice(0)) db.$client.close();
-    for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true });
+    db.delete(appState).run();
+  });
+
+  afterAll(async () => {
+    db.$client.close();
+    await rm(suiteDir, { recursive: true, force: true });
+    await runtime.dispose();
   });
 
   it("replaces preparation statuses (topic + skills) in place with the generation status while the model generates (AC3)", async () => {
-    const caseDir = await mkdtemp(join(tmpdir(), "tachi-tg-offline-session-"));
-    tempDirs.push(caseDir);
-
     const modelEntered = Promise.withResolvers<void>();
     const releaseModel = Promise.withResolvers<void>();
     let coordinatorRef: Coordinator | null = null;
@@ -302,7 +227,6 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
     };
 
     const session = await openPersistedSession({
-      caseDir,
       extensionFactories: [skillFactory],
       replies: [
         {
@@ -313,7 +237,7 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
       ],
     });
 
-    const { coordinator, regs, calls } = await setupCoordinator(session, ["Generating response…"]);
+    const { coordinator, regs, calls } = await startCoordinator(session, ["Generating response…"]);
     coordinatorRef = coordinator;
 
     regs.inboundMiddleware.push(async (_msg, _ctx, next) => {
@@ -321,31 +245,16 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
       await next();
     });
 
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
-
     coordinator.submit(textMessage("telegram", "hello"));
     await modelEntered.promise;
 
     // Wait for the FIFO mutex to finish all three status updates while the model is still thinking.
     await vi.waitFor(
       () =>
-        expect(calls).toEqual([
-          expect.objectContaining({
-            type: "send",
-            messageId: 1,
-            text: "Checking conversation topic…",
-          }),
-          expect.objectContaining({
-            type: "edit",
-            messageId: 1,
-            text: "Checking for relevant skills…",
-          }),
-          expect.objectContaining({
-            type: "edit",
-            messageId: 1,
-            text: "Generating response…",
-          }),
+        expect(messageCalls(calls)).toEqual([
+          { type: "send", text: "Checking conversation topic…" },
+          { type: "edit", messageId: 1, text: "Checking for relevant skills…" },
+          { type: "edit", messageId: 1, text: "Generating response…" },
         ]),
       { interval: 1 },
     );
@@ -353,31 +262,22 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
     releaseModel.resolve();
     await vi.waitFor(
       () =>
-        expect(calls.at(-1)).toEqual(
-          expect.objectContaining({
-            type: "edit",
-            messageId: 1,
-            text: "Hello from the model.",
-          }),
-        ),
+        expect(messageCalls(calls).at(-1)).toEqual({
+          type: "edit",
+          messageId: 1,
+          text: "Hello from the model.",
+        }),
       { interval: 1 },
     );
 
     expect(calls.filter((call) => call.type === "send")).toHaveLength(1);
-
-    controller.abort();
-    await loop;
   });
 
   it("sends a fresh silent generation status when no prior preparation status ran and edits it in place at finalize (AC4)", async () => {
-    const caseDir = await mkdtemp(join(tmpdir(), "tachi-tg-offline-session-"));
-    tempDirs.push(caseDir);
-
     const modelEntered = Promise.withResolvers<void>();
     const releaseModel = Promise.withResolvers<void>();
 
     const session = await openPersistedSession({
-      caseDir,
       replies: [
         {
           text: "Quick answer.",
@@ -387,72 +287,47 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
       ],
     });
 
-    const { coordinator, calls } = await setupCoordinator(session, ["Thinking…"], true);
-
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
+    const { coordinator, calls, api } = await startCoordinator(session, ["Thinking…"], true);
 
     coordinator.submit(textMessage("telegram", "hi"));
     await modelEntered.promise;
 
     await vi.waitFor(
-      () =>
-        expect(calls).toEqual([
-          {
-            type: "send",
-            messageId: 1,
-            text: "Thinking…",
-            other: {
-              entities: [{ type: "italic", offset: 0, length: "Thinking…".length }],
-              disable_notification: true,
-            },
-          },
-        ]),
+      () => {
+        expect(messageCalls(calls)).toEqual([{ type: "send", text: "Thinking…" }]);
+        expect(api.sendMessage).toHaveBeenCalledWith(42, "Thinking…", {
+          entities: [{ type: "italic", offset: 0, length: "Thinking…".length }],
+          disable_notification: true,
+        });
+      },
       { interval: 1 },
     );
 
     releaseModel.resolve();
     await vi.waitFor(
       () =>
-        expect(calls.at(-1)).toEqual(
-          expect.objectContaining({
-            type: "edit",
-            messageId: 1,
-            text: "Quick answer.",
-          }),
-        ),
+        expect(messageCalls(calls).at(-1)).toEqual({
+          type: "edit",
+          messageId: 1,
+          text: "Quick answer.",
+        }),
       { interval: 1 },
     );
 
     expect(calls.filter((call) => call.type === "send")).toHaveLength(1);
-
-    controller.abort();
-    await loop;
   });
 
   it("keeps pre-run compaction, skill selection, generation status, and the final reply on one message with no orphan (AC12)", async () => {
-    const caseDir = await mkdtemp(join(tmpdir(), "tachi-tg-offline-session-"));
-    tempDirs.push(caseDir);
-
-    let emitSkillStatus = false;
     let coordinatorRef: Coordinator | null = null;
 
-    const factory: ExtensionFactory = (pi) => {
-      pi.on("session_before_compact", (event: SessionBeforeCompactEvent) => ({
-        compaction: {
-          summary: "Earlier turn summary.",
-          firstKeptEntryId: event.preparation.firstKeptEntryId,
-          tokensBefore: event.preparation.tokensBefore,
-        },
-      }));
+    const skillFactory: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", async () => {
-        if (emitSkillStatus) coordinatorRef?.status("Checking for relevant skills…");
+        coordinatorRef?.status("Checking for relevant skills…");
       });
     };
 
     const session = await openPersistedSession({
-      caseDir,
-      extensionFactories: [factory],
+      extensionFactories: [cannedCompaction("Earlier turn summary."), skillFactory],
       compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 },
       replies: [
         // Turn 1: aborted with high input tokens so turn 2's _prepareRun triggers _checkCompaction
@@ -469,9 +344,8 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
 
     // Seed turn 1 before attaching the coordinator/channel so turn 2 starts with no prior lead-in.
     await session.prompt("seed turn");
-    emitSkillStatus = true;
 
-    const { coordinator, regs, calls } = await setupCoordinator(session, ["Generating response…"]);
+    const { coordinator, regs, calls } = await startCoordinator(session, ["Generating response…"]);
     coordinatorRef = coordinator;
 
     regs.inboundMiddleware.push(async (_msg, _ctx, next) => {
@@ -479,32 +353,24 @@ describe("Coordinator + TelegramChannel offline handoff on real pi session", () 
       await next();
     });
 
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
-
     coordinator.submit(textMessage("telegram", "turn 2"));
     await vi.waitFor(
       () =>
-        expect(calls.at(-1)).toEqual(
-          expect.objectContaining({
-            type: "edit",
-            messageId: 1,
-            text: "Compacted reply.",
-          }),
-        ),
+        expect(messageCalls(calls).at(-1)).toEqual({
+          type: "edit",
+          messageId: 1,
+          text: "Compacted reply.",
+        }),
       { interval: 1 },
     );
 
     // Every single status and the final response landed on message 1 — zero orphaned message 2.
-    expect(calls.map(({ type, messageId, text }) => ({ type, messageId, text }))).toEqual([
-      { type: "send", messageId: 1, text: "Checking conversation topic…" },
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Checking conversation topic…" },
       { type: "edit", messageId: 1, text: "Compacting conversation…" },
       { type: "edit", messageId: 1, text: "Checking for relevant skills…" },
       { type: "edit", messageId: 1, text: "Generating response…" },
       { type: "edit", messageId: 1, text: "Compacted reply." },
     ]);
-
-    controller.abort();
-    await loop;
   });
 });

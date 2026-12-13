@@ -1,26 +1,20 @@
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { type Bot, GrammyError, HttpError } from "grammy";
+import { GrammyError, HttpError } from "grammy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ChannelRuntime } from "../../src/channels/types.ts";
 import type { AgentEvent } from "../../src/domain/agent-events.ts";
 import { textMessage } from "../../src/domain/message.ts";
 import { packCallbackData } from "../../src/extensions/telegram/buttons.ts";
 import {
   BOT_COMMANDS,
-  type RecordDetails,
   STOP_ACKNOWLEDGEMENT,
   STOP_COMMAND,
-  TelegramChannel,
   type TelegramChannelOptions,
   UNRESOLVED_REACTION_NOTICE,
   UNRESOLVED_REPLY_HINT,
 } from "../../src/extensions/telegram/channel.ts";
 import { toTelegramEntities } from "../../src/extensions/telegram/entities.ts";
-import { MultiSelectRegistry } from "../../src/extensions/telegram/multiselect.ts";
 import type { Logger } from "../../src/log.ts";
+import { createTestChannel, messageCalls } from "./helpers.ts";
 
 /** The literal display text the channel produces for a given markdown input. */
 const rendered = (markdown: string): string => toTelegramEntities(markdown).text;
@@ -33,235 +27,8 @@ const fakeLog = {
   child: vi.fn(),
 } as unknown as Logger;
 
-interface ApiCall {
-  type: "send" | "edit" | "delete" | "copy" | "action";
-  messageId?: number;
-  text?: string;
-}
-
-type UpdateHandler = (ctx: unknown) => Promise<void> | void;
-
-interface MessageRouting {
-  treeEntryId: string;
-  branchId: string;
-}
-
-/**
- * A ledger row the fake store serves — routing plus the quote-recovery metadata seeds (R18/R19).
- * Omitted flags default the way the real store does: in-conversation, bottom of its direction
- * (tests that seed a bare routing behave like the pre-ledger bottom-of-conversation row).
- */
-interface LedgerRow extends MessageRouting {
-  label?: string | null;
-  inConversation?: boolean;
-  isLatestInConversation?: boolean;
-}
-
-interface RecordedMessage {
-  messageId: string;
-  routing: MessageRouting;
-  direction: "incoming" | "outgoing";
-  details?: RecordDetails;
-}
-
-const makeChannel = (overrides: Partial<TelegramChannelOptions> = {}) => {
-  const handlers = new Map<string, UpdateHandler>();
-  const calls: ApiCall[] = [];
-  let next = 0;
-
-  const recorded: RecordedMessage[] = [];
-  const mappings = new Map<string, LedgerRow>();
-  // The trunk routing for the message being produced/received: live leaf entry + live branch id.
-  const routing = {
-    current: { treeEntryId: "entry-1", branchId: "topic-1" } as MessageRouting | null,
-  };
-
-  const store = {
-    record: vi.fn(
-      (
-        messageId: string,
-        value: MessageRouting,
-        direction: "incoming" | "outgoing",
-        details?: RecordDetails,
-      ) => {
-        recorded.push({ messageId, routing: value, direction, details });
-        mappings.set(messageId, { ...value, ...details });
-      },
-    ),
-    resolve: vi.fn((messageId: string) => {
-      const row = mappings.get(messageId);
-      if (row == null) return null;
-
-      return { treeEntryId: row.treeEntryId, branchId: row.branchId, label: row.label ?? null };
-    }),
-    // Store semantics: an unrecorded row is never the bottom; seeded flags default to
-    // in-conversation and bottom-of-direction (a bare routing = the pre-ledger bottom row).
-    isConversationBottom: vi.fn((messageId: string) => {
-      const row = mappings.get(messageId);
-      return row != null && (row.inConversation ?? true) && (row.isLatestInConversation ?? true);
-    }),
-  };
-
-  const api = {
-    sendMessage: vi.fn(async (_chat: number, text: string, _other?: unknown) => {
-      calls.push({ type: "send", text });
-      next += 1;
-      return { message_id: next };
-    }),
-    copyMessage: vi.fn(async (_chat: number, _fromChat: number, messageId: number) => {
-      calls.push({ type: "copy", messageId });
-      next += 1;
-      return { message_id: next };
-    }),
-    editMessageText: vi.fn(
-      async (_chat: number, messageId: number, text: string, _other?: unknown) => {
-        calls.push({ type: "edit", messageId, text });
-        return true;
-      },
-    ),
-    deleteMessage: vi.fn(async (_chat: number, messageId: number) => {
-      calls.push({ type: "delete", messageId });
-      return true;
-    }),
-    sendChatAction: vi.fn(async () => {
-      calls.push({ type: "action" });
-      return true;
-    }),
-    setMyCommands: vi.fn(async () => true),
-    getFile: vi.fn(async () => ({ file_path: "documents/file.bin" })),
-    editMessageReplyMarkup: vi.fn(async () => true),
-    pinChatMessage: vi.fn(async () => true),
-    unpinChatMessage: vi.fn(async () => true),
-    setMessageReaction: vi.fn(async () => true),
-  };
-
-  let errorHandler: (boundary: { error: unknown }) => void = () => {};
-  let running = false;
-  const startCalls: unknown[] = [];
-
-  const bot = {
-    api,
-    token: "token",
-    on: (event: string, handler: UpdateHandler) => handlers.set(event, handler),
-    catch: (handler: (boundary: { error: unknown }) => void) => {
-      errorHandler = handler;
-    },
-    init: async () => {},
-    start: async (opts: unknown) => {
-      startCalls.push(opts);
-    },
-    isRunning: () => running,
-    stop: vi.fn(async () => {
-      running = false;
-    }),
-  } as unknown as Bot;
-
-  const stop = vi.fn(async () => {});
-  const submit = vi.fn();
-  const runtime: ChannelRuntime = { log: fakeLog, submit };
-  const multiSelects = new MultiSelectRegistry();
-
-  const channel = new TelegramChannel(bot, {
-    chatId: 42,
-    allowMedia: false,
-    pushNotifications: false,
-    pushNotificationMinSeconds: 0,
-    mediaDir: join(tmpdir(), "media-test"),
-    stop,
-    store,
-    multiSelects,
-    currentRouting: () => routing.current,
-    ...overrides,
-  });
-
-  const dispatchText = async (
-    text: string,
-    messageId = 1,
-    replyTo?: { message_id: number; text?: string },
-  ) => {
-    const handler = handlers.get("message");
-    if (handler == null) throw new Error("message handler not registered");
-
-    await handler({
-      chat: { id: 42 },
-      message: { message_id: messageId, text, reply_to_message: replyTo },
-    });
-  };
-
-  const dispatchReaction = async (
-    messageId: number,
-    emoji: string,
-    userId = 42,
-    chatId = 42,
-    oldEmoji: string | null = null,
-  ) => {
-    const handler = handlers.get("message_reaction");
-    if (handler == null) throw new Error("message_reaction handler not registered");
-
-    await handler({
-      chat: { id: chatId },
-      messageReaction: {
-        message_id: messageId,
-        user: { id: userId },
-        new_reaction: [{ type: "emoji", emoji }],
-        old_reaction: oldEmoji == null ? [] : [{ type: "emoji", emoji: oldEmoji }],
-      },
-    });
-  };
-
-  const dispatchMessage = async (message: Record<string, unknown>, chatId = 42) => {
-    const handler = handlers.get("message");
-    if (handler == null) throw new Error("message handler not registered");
-
-    await handler({ chat: { id: chatId }, message });
-  };
-
-  const dispatchCallback = async (
-    overrides: {
-      data?: string;
-      fromId?: number;
-      messageId?: number | null;
-      answer?: () => Promise<unknown>;
-    } = {},
-  ) => {
-    const handler = handlers.get("callback_query:data");
-    if (handler == null) throw new Error("callback_query:data handler not registered");
-
-    await handler({
-      answerCallbackQuery: overrides.answer ?? (async () => true),
-      callbackQuery: {
-        from: { id: overrides.fromId ?? 42 },
-        data: overrides.data ?? "",
-        message:
-          overrides.messageId === null ? undefined : { message_id: overrides.messageId ?? 5 },
-      },
-    });
-  };
-
-  return {
-    channel,
-    api,
-    calls,
-    stop,
-    submit,
-    runtime,
-    multiSelects,
-    dispatchText,
-    dispatchReaction,
-    dispatchMessage,
-    dispatchCallback,
-    store,
-    recorded,
-    mappings,
-    routing,
-    triggerError: (error: unknown) => errorHandler({ error }),
-    startCalls,
-    setRunning: (value: boolean) => {
-      running = value;
-    },
-    botStop: bot.stop,
-  };
-};
+const makeChannel = (overrides: Partial<TelegramChannelOptions> = {}) =>
+  createTestChannel(overrides, fakeLog);
 
 async function* stream(events: AgentEvent[]): AsyncGenerator<AgentEvent> {
   // agent_start is always the first event — it signals that before_agent_start
@@ -2512,13 +2279,18 @@ async function* rawStream(events: AgentEvent[]): AsyncGenerator<AgentEvent> {
 }
 
 describe("lazy renderer and preparation handoff", () => {
+  const startChannel = async (overrides?: Partial<TelegramChannelOptions>) => {
+    const built = makeChannel(overrides);
+    await built.channel.start(built.runtime);
+    return built;
+  };
+
   afterEach(() => {
     vi.useRealTimers();
   });
 
   it("renders status lines containing markdown characters literally in italics and ignores empty status text (AC2)", async () => {
-    const { channel, runtime, api } = makeChannel();
-    await channel.start(runtime);
+    const { channel, api } = await startChannel();
 
     // Empty status is a no-op (never sends empty text that Telegram rejects with 400).
     channel.status("");
@@ -2544,8 +2316,7 @@ describe("lazy renderer and preparation handoff", () => {
   });
 
   it("serializes a deferred in-flight lead-in send behind startStreamingRenderer so message 1 is reclaimed (AC9)", async () => {
-    const { channel, runtime, api, calls } = makeChannel();
-    await channel.start(runtime);
+    const { channel, api, calls } = await startChannel();
 
     const sendGate = Promise.withResolvers<{ message_id: number }>();
     api.sendMessage.mockImplementationOnce(async (_chat, text) => {
@@ -2570,7 +2341,7 @@ describe("lazy renderer and preparation handoff", () => {
     sendGate.resolve({ message_id: 1 });
     await responding;
 
-    expect(calls.filter((call) => call.type !== "action")).toEqual([
+    expect(messageCalls(calls)).toEqual([
       { type: "send", text: "Generating response…" },
       { type: "edit", messageId: 1, text: "Final answer." },
     ]);
@@ -2581,8 +2352,7 @@ describe("lazy renderer and preparation handoff", () => {
       { kind: "tool-start", toolCallId: "t1", toolName: "read", args: { path: "notes.md" } },
       { kind: "status", text: "Provider hiccup — retrying…" },
     ] as AgentEvent[]) {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+      const { channel, calls } = await startChannel();
 
       channel.status("Generating response…");
       const { events, push, end } = pushableStream();
@@ -2607,57 +2377,50 @@ describe("lazy renderer and preparation handoff", () => {
     }
   });
 
-  it("deletes the lead-in on result-only and in-band error turns without recording it in channel_messages (AC11)", async () => {
-    // 1. Empty result turn
-    {
-      const { channel, runtime, calls, recorded } = makeChannel();
-      await channel.start(runtime);
+  it("deletes the lead-in on a result-only turn without recording it in channel_messages (AC11)", async () => {
+    const { channel, calls, recorded } = await startChannel();
 
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([{ kind: "result", stopReason: "done" }]),
-      });
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([{ kind: "result", stopReason: "done" }]),
+    });
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "delete", messageId: 1 },
-      ]);
-      expect(recorded.filter((r) => r.messageId === "1")).toEqual([]);
-    }
-
-    // 2. In-band error turn: lead-in (id 1) is deleted with no row; error notice (id 2) records out-of-conversation per R19.
-    {
-      const { channel, runtime, calls, recorded } = makeChannel();
-      await channel.start(runtime);
-
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([
-          { kind: "error", message: "boom", recoverable: true, errorKind: "provider" },
-        ]),
-      });
-
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "send", text: "⚠️ Error: boom" },
-        { type: "delete", messageId: 1 },
-      ]);
-      expect(recorded.filter((r) => r.messageId === "1")).toEqual([]);
-      expect(recorded).toContainEqual(
-        expect.objectContaining({
-          messageId: "2",
-          direction: "outgoing",
-          details: expect.objectContaining({ inConversation: false }),
-        }),
-      );
-    }
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "delete", messageId: 1 },
+    ]);
+    expect(recorded.filter((r) => r.messageId === "1")).toEqual([]);
   });
 
-  it("forwards pre-agent_start status events onto the single lead-in even while showLeadIn is in flight (AC12)", async () => {
-    const { channel, runtime, calls } = makeChannel();
-    await channel.start(runtime);
+  it("deletes the lead-in on an in-band error turn and records only the error notice out-of-conversation (AC11)", async () => {
+    const { channel, calls, recorded } = await startChannel();
+
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "error", message: "boom", recoverable: true, errorKind: "provider" },
+      ]),
+    });
+
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "send", text: "⚠️ Error: boom" },
+      { type: "delete", messageId: 1 },
+    ]);
+    expect(recorded.filter((r) => r.messageId === "1")).toEqual([]);
+    expect(recorded).toContainEqual(
+      expect.objectContaining({
+        messageId: "2",
+        direction: "outgoing",
+        details: expect.objectContaining({ inConversation: false }),
+      }),
+    );
+  });
+
+  it("forwards pre-agent_start status events onto the single lead-in without duplicate typing pings (AC12)", async () => {
+    const { channel, api, calls } = await startChannel();
 
     channel.status("Checking conversation topic…");
     // No settle(): lead-in send is still in flight when leading compaction status arrives.
@@ -2674,69 +2437,65 @@ describe("lazy renderer and preparation handoff", () => {
 
     await channel.respond({ message: textMessage("telegram", "hi"), events });
 
-    expect(calls.filter((call) => call.type !== "action")).toEqual([
+    expect(messageCalls(calls)).toEqual([
       { type: "send", text: "Checking conversation topic…" },
       { type: "edit", messageId: 1, text: "Compacting conversation…" },
       { type: "edit", messageId: 1, text: "Checking for relevant skills…" },
       { type: "edit", messageId: 1, text: "Generating response…" },
       { type: "edit", messageId: 1, text: "Answer after compaction." },
     ]);
+    // Only respond()'s startTyping() fired sendChatAction; the three status() calls while
+    // respond()'s typing loop was active skipped redundant pingTyping() calls.
+    expect(api.sendChatAction).toHaveBeenCalledTimes(1);
   });
 
-  it("handles pre-agent_start error/result without dropping them, leaves lead-in intact on empty/status-only streams while stopping typing, and cleans up on mid-loop throw (AC7)", async () => {
-    // 1. Pre-agent_start error (no agent_start): sends error notice and deletes existing lead-in.
-    {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+  it("surfaces a pre-agent_start error and deletes the existing lead-in (AC7)", async () => {
+    const { channel, calls } = await startChannel();
 
-      channel.status("Checking conversation topic…");
-      await settle();
+    channel.status("Checking conversation topic…");
+    await settle();
 
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: rawStream([
-          { kind: "error", message: "no API key", recoverable: false, errorKind: "auth" },
-        ]),
-      });
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: rawStream([
+        { kind: "error", message: "no API key", recoverable: false, errorKind: "auth" },
+      ]),
+    });
 
-      expect(calls.filter((call) => call.type === "send").map((c) => c.text)).toEqual([
-        "Checking conversation topic…",
-        "⚠️ Error: no API key\n\nThis needs your attention — the next message won't recover on its own.",
-      ]);
-      expect(calls).toContainEqual({ type: "delete", messageId: 1 });
-    }
+    expect(calls.filter((call) => call.type === "send").map((c) => c.text)).toEqual([
+      "Checking conversation topic…",
+      "⚠️ Error: no API key\n\nThis needs your attention — the next message won't recover on its own.",
+    ]);
+    expect(calls).toContainEqual({ type: "delete", messageId: 1 });
+  });
 
-    // 2. Pre-agent_start result (e.g. handled pi command, no agent_start): deletes existing lead-in.
-    {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+  it("deletes the existing lead-in on a pre-agent_start result event (AC7)", async () => {
+    const { channel, calls } = await startChannel();
 
-      channel.status("Checking conversation topic…");
-      await settle();
+    channel.status("Checking conversation topic…");
+    await settle();
 
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: rawStream([{ kind: "result", stopReason: "done" }]),
-      });
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: rawStream([{ kind: "result", stopReason: "done" }]),
+    });
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Checking conversation topic…" },
-        { type: "delete", messageId: 1 },
-      ]);
-    }
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Checking conversation topic…" },
+      { type: "delete", messageId: 1 },
+    ]);
+  });
 
-    // 3. Empty stream and leading-status-only stream: return without deleting lead-in, and stop typing interval.
+  it("leaves the lead-in intact and stops typing on empty and leading-status-only streams (AC7)", async () => {
     vi.useFakeTimers();
     for (const events of [
       rawStream([]),
       rawStream([{ kind: "status", text: "Compacting conversation…" }]),
     ]) {
-      const { channel, runtime, api, calls } = makeChannel();
-      await channel.start(runtime);
+      const { channel, api, calls } = await startChannel();
 
       channel.status("Checking conversation topic…");
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
 
       await channel.respond({ message: textMessage("telegram", "hi"), events });
       const actionsAfterReturn = api.sendChatAction.mock.calls.length;
@@ -2746,41 +2505,37 @@ describe("lazy renderer and preparation handoff", () => {
       expect(api.sendChatAction.mock.calls.length).toBe(actionsAfterReturn);
       expect(calls.filter((call) => call.type === "delete")).toEqual([]);
     }
+  });
 
-    // 4. Mid-loop throw after agent_start: stops typing, clears activeRenderer, leaves message 1 untouched.
-    {
-      const { channel, runtime, api, calls } = makeChannel();
-      await channel.start(runtime);
+  it("stops typing, clears activeRenderer, and leaves message 1 untouched on a mid-loop throw (AC7)", async () => {
+    vi.useFakeTimers();
+    const { channel, api, calls } = await startChannel();
 
-      channel.status("Generating response…");
-      await Promise.resolve();
-      await Promise.resolve();
+    channel.status("Generating response…");
+    await vi.advanceTimersByTimeAsync(0);
 
-      const throwing = (async function* (): AsyncGenerator<AgentEvent> {
-        yield { kind: "agent_start" };
-        throw new Error("stream boom");
-      })();
+    const throwing = (async function* (): AsyncGenerator<AgentEvent> {
+      yield { kind: "agent_start" };
+      throw new Error("stream boom");
+    })();
 
-      await expect(
-        channel.respond({ message: textMessage("telegram", "hi"), events: throwing }),
-      ).rejects.toThrow("stream boom");
+    await expect(
+      channel.respond({ message: textMessage("telegram", "hi"), events: throwing }),
+    ).rejects.toThrow("stream boom");
 
-      const actionsAfterThrow = api.sendChatAction.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(15_000);
-      expect(api.sendChatAction.mock.calls.length).toBe(actionsAfterThrow);
-      expect(calls.filter((call) => call.type === "delete")).toEqual([]);
+    const actionsAfterThrow = api.sendChatAction.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(api.sendChatAction.mock.calls.length).toBe(actionsAfterThrow);
+    expect(calls.filter((call) => call.type === "delete")).toEqual([]);
 
-      // activeRenderer was cleared in finally: a follow-up status uses the lead-in path, not the dead renderer.
-      channel.status("Next turn prep…");
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(calls.filter((call) => call.type === "send")).toHaveLength(2);
-    }
+    // activeRenderer was cleared on throw: a follow-up status uses the lead-in path, not the dead renderer.
+    channel.status("Next turn prep…");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls.filter((call) => call.type === "send")).toHaveLength(2);
   });
 
   it("ignores a second agent_start mid-exchange so a retry status stays visible (AC6)", async () => {
-    const { channel, runtime, calls } = makeChannel();
-    await channel.start(runtime);
+    const { channel, calls } = await startChannel();
 
     channel.status("Generating response…");
     await channel.respond({
@@ -2795,16 +2550,15 @@ describe("lazy renderer and preparation handoff", () => {
       ]),
     });
 
-    expect(calls.filter((call) => call.type !== "action")).toEqual([
+    expect(messageCalls(calls)).toEqual([
       { type: "send", text: "Generating response…" },
       { type: "edit", messageId: 1, text: rendered("Partial\n\n_Provider hiccup — retrying…_") },
       { type: "edit", messageId: 1, text: "Complete." },
     ]);
   });
 
-  it("delegates a queued showLeadIn call to activeRenderer instead of spawning an orphaned second message (AC13)", async () => {
-    const { channel, runtime, api, calls } = makeChannel();
-    await channel.start(runtime);
+  it("delegates a queued status call to activeRenderer instead of spawning an orphaned second message (AC13)", async () => {
+    const { channel, api, calls } = await startChannel();
 
     const sendGate = Promise.withResolvers<{ message_id: number }>();
     api.sendMessage.mockImplementationOnce(async (_chat, text) => {
@@ -2818,14 +2572,14 @@ describe("lazy renderer and preparation handoff", () => {
     const { events, push, end } = pushableStream();
     const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
     await settle();
-    // 3. Another status arrives while activeRenderer is still null → queues showLeadIn behind startStreamingRenderer.
+    // 3. Another status arrives while activeRenderer is still null → queues behind startStreamingRenderer.
     channel.status("Mid-run status…");
 
-    // Release the gate so mutex drains: showLeadIn(gen) → startStreamingRenderer → showLeadIn(mid-run).
+    // Release the gate so mutex drains: status(gen) → startStreamingRenderer → status(mid-run).
     sendGate.resolve({ message_id: 1 });
     await settle();
 
-    // The queued showLeadIn delegated to activeRenderer.showTransient on message 1 — NO second sendMessage.
+    // The queued status delegated to activeRenderer.showTransient on message 1 — NO second sendMessage.
     expect(calls.filter((call) => call.type === "send")).toEqual([
       { type: "send", text: "Generating response…" },
     ]);
@@ -2846,220 +2600,235 @@ describe("lazy renderer and preparation handoff", () => {
     });
   });
 
-  it("logs a warning on showLeadIn failure (fresh send and edit) without breaking the renderer or aborting the response (AC14)", async () => {
-    // 1. Fresh sendMessage fails: warns, leadInMessageId stays null, finalize sends fresh.
-    {
-      const { channel, runtime, api, calls } = makeChannel();
-      await channel.start(runtime);
+  it("keeps a late status queued ahead of finalize on the active renderer instead of spawning an orphaned lead-in", async () => {
+    const { channel, api, calls } = await startChannel();
 
-      api.sendMessage.mockRejectedValueOnce(new Error("network down"));
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([
-          { kind: "text", text: "Recovered reply." },
-          { kind: "result", stopReason: "done" },
-        ]),
-      });
+    channel.status("Generating response…");
+    const { events, push, end } = pushableStream();
+    const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
+    await settle();
 
-      expect(fakeLog.warn).toHaveBeenCalledWith(expect.anything(), "lead-in status failed");
-      expect(calls.filter((call) => call.type === "send")).toEqual([
-        { type: "send", text: "Recovered reply." },
-      ]);
-    }
+    // Hold the send mutex with an out-of-band delivery while the stream finishes.
+    const deliverGate = Promise.withResolvers<{ message_id: number }>();
+    api.sendMessage.mockImplementationOnce(async (_chat, text) => {
+      calls.push({ type: "send", text });
+      return deliverGate.promise;
+    });
+    const delivering = channel.deliver({ text: "Out-of-band notice" });
+    await settle();
 
-    // 2. Edit of existing lead-in fails: warns, leadInMessageId stays 1, renderer is unbroken and edits id 1 in place.
-    {
-      const { channel, runtime, api, calls } = makeChannel();
-      await channel.start(runtime);
+    // Queue a late status ahead of finalizeResponse on the mutex, then end the stream.
+    channel.status("Late mid-run status…");
+    push({ kind: "text", text: "Final answer." });
+    push({ kind: "result", stopReason: "done" });
+    end();
+    await settle();
 
-      channel.status("Checking conversation topic…");
-      await settle();
+    deliverGate.resolve({ message_id: 2 });
+    await Promise.all([delivering, responding]);
 
-      api.editMessageText.mockRejectedValueOnce(new Error("transient 502"));
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([
-          { kind: "text", text: "Edited in place." },
-          { kind: "result", stopReason: "done" },
-        ]),
-      });
-
-      expect(fakeLog.warn).toHaveBeenCalledWith(expect.anything(), "lead-in status failed");
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Checking conversation topic…" },
-        { type: "edit", messageId: 1, text: "Edited in place." },
-      ]);
-    }
+    // Only message 1 (lead-in) and message 2 (out-of-band delivery) were sent — no orphaned message 3.
+    expect(calls.filter((call) => call.type === "send")).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "send", text: "Out-of-band notice" },
+    ]);
+    expect(calls.filter((call) => call.type === "edit").at(-1)).toEqual({
+      type: "edit",
+      messageId: 1,
+      text: "Final answer.",
+    });
   });
 
-  it("excludes generation status from the ledger and pin_message, and honors pushNotifications on fresh sends (AC15)", async () => {
-    // 1. pushNotifications: true → fresh lead-in sends silently, no premature copyMessage, ledger stores only final text.
-    {
-      const { channel, runtime, api, calls, recorded } = makeChannel({
-        pushNotifications: true,
-        pushNotificationMinSeconds: 60,
-      });
-      await channel.start(runtime);
+  it("warns on a failed fresh lead-in send without breaking the renderer or aborting the response (AC14)", async () => {
+    const { channel, api, calls } = await startChannel();
 
-      channel.status("Generating response…");
-      const { events, push, end } = pushableStream();
-      const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
-      await settle();
+    api.sendMessage.mockRejectedValueOnce(new Error("network down"));
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Recovered reply." },
+        { kind: "result", stopReason: "done" },
+      ]),
+    });
 
-      expect(api.sendMessage).toHaveBeenCalledTimes(1);
-      expect(api.sendMessage).toHaveBeenCalledWith(42, "Generating response…", {
-        entities: [{ type: "italic", offset: 0, length: "Generating response…".length }],
-        disable_notification: true,
-      });
-      expect(calls.filter((call) => call.type === "copy")).toEqual([]);
-
-      push({ kind: "text", text: "Final reply." });
-      push({ kind: "result", stopReason: "done" });
-      end();
-      await responding;
-
-      expect(recorded).toEqual([
-        expect.objectContaining({
-          messageId: "1",
-          direction: "outgoing",
-          details: { label: "Final reply." },
-        }),
-      ]);
-    }
-
-    // 2. pushNotifications: false → fresh lead-in omits disable_notification (default notification behavior per R24).
-    {
-      const { channel, runtime, api } = makeChannel({ pushNotifications: false });
-      await channel.start(runtime);
-
-      channel.status("Generating response…");
-      await settle();
-
-      expect(api.sendMessage).toHaveBeenCalledWith(42, "Generating response…", {
-        entities: [{ type: "italic", offset: 0, length: "Generating response…".length }],
-      });
-    }
-
-    // 3. pin_message on a no-text turn with a generation-status lead-in still settles requestPin() to null.
-    {
-      const { channel, runtime, api } = makeChannel();
-      await channel.start(runtime);
-
-      channel.status("Generating response…");
-      const { events, push, end } = pushableStream();
-      const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
-      await settle();
-
-      const pin = channel.requestPin();
-      push({ kind: "tool-start", toolCallId: "p1", toolName: "pin_message", args: {} });
-      await expect(pin).resolves.toBeNull();
-      expect(api.pinChatMessage).not.toHaveBeenCalled();
-
-      push({ kind: "result", stopReason: "done" });
-      end();
-      await responding;
-    }
+    expect(fakeLog.warn).toHaveBeenCalledWith(expect.anything(), "lead-in status failed");
+    expect(calls.filter((call) => call.type === "send")).toEqual([
+      { type: "send", text: "Recovered reply." },
+    ]);
   });
 
-  it("composes a generation-status lead-in with text-only headers, reaction-bearing headers, and >4096-char overflow (AC16)", async () => {
-    // 1. Text-only decision header anchors above body through finalization.
-    {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+  it("warns on a failed lead-in edit without breaking the renderer or losing message 1 (AC14)", async () => {
+    const { channel, api, calls } = await startChannel();
 
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([
-          { kind: "text", text: "Answer body." },
-          { kind: "result", stopReason: "done" },
-        ]),
-        header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
-      });
+    channel.status("Checking conversation topic…");
+    await settle();
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "edit", messageId: 1, text: rendered("_📌 Checkpoint set — parked_") },
-        {
-          type: "edit",
-          messageId: 1,
-          text: rendered("_📌 Checkpoint set — parked_\n\nAnswer body."),
-        },
-      ]);
-    }
+    api.editMessageText.mockRejectedValueOnce(new Error("transient 502"));
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Edited in place." },
+        { kind: "result", stopReason: "done" },
+      ]),
+    });
 
-    // 1b. A text-only header on a turn with no text: the lead-in is kept and carries the header.
-    {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+    expect(fakeLog.warn).toHaveBeenCalledWith(expect.anything(), "lead-in status failed");
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Checking conversation topic…" },
+      { type: "edit", messageId: 1, text: "Edited in place." },
+    ]);
+  });
 
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([{ kind: "result", stopReason: "done" }]),
-        header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
-      });
+  it("sends a silent fresh lead-in under pushNotifications and records only final text in the ledger (AC15)", async () => {
+    const { channel, api, calls, recorded } = await startChannel({
+      pushNotifications: true,
+      pushNotificationMinSeconds: 60,
+    });
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "edit", messageId: 1, text: rendered("_📌 Checkpoint set — parked_") },
-      ]);
-    }
+    channel.status("Generating response…");
+    const { events, push, end } = pushableStream();
+    const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
+    await settle();
 
-    // 2. Reaction-bearing header renders no text header prefix and applies emoji after finalize.
-    {
-      const { channel, runtime, api, calls } = makeChannel();
-      await channel.start(runtime);
+    expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    expect(api.sendMessage).toHaveBeenCalledWith(42, "Generating response…", {
+      entities: [{ type: "italic", offset: 0, length: "Generating response…".length }],
+      disable_notification: true,
+    });
+    expect(calls.filter((call) => call.type === "copy")).toEqual([]);
 
-      channel.status("Generating response…");
-      await channel.respond({
-        message: textMessage("telegram", "hi"),
-        events: stream([
-          { kind: "text", text: "Fresh topic answer." },
-          { kind: "result", stopReason: "done" },
-        ]),
-        header: { label: "🆕 New topic", note: "fresh", rollbackable: true, reaction: "🔥" },
-      });
+    push({ kind: "text", text: "Final reply." });
+    push({ kind: "result", stopReason: "done" });
+    end();
+    await responding;
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "edit", messageId: 1, text: "Fresh topic answer." },
-      ]);
-      expect(api.setMessageReaction).toHaveBeenCalledWith(42, 1, [{ type: "emoji", emoji: "🔥" }]);
-    }
+    expect(recorded).toEqual([
+      expect.objectContaining({
+        messageId: "1",
+        direction: "outgoing",
+        details: { label: "Final reply." },
+      }),
+    ]);
+  });
 
-    // 3. Streamed text exceeding 4096 chars commits chunk 1 onto message 1 and sends the tail as message 2 at finalize.
-    {
-      const { channel, runtime, calls } = makeChannel();
-      await channel.start(runtime);
+  it("omits disable_notification on a fresh lead-in when pushNotifications is false (AC15)", async () => {
+    const { channel, api } = await startChannel({ pushNotifications: false });
 
-      channel.status("Generating response…");
-      const para1 = "A".repeat(3000);
-      const para2 = "B".repeat(2000);
-      const { events, push, end } = pushableStream();
-      const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
-      await settle();
+    channel.status("Generating response…");
+    await settle();
 
-      push({ kind: "text", text: `${para1}\n\n${para2}` });
-      await settle();
+    expect(api.sendMessage).toHaveBeenCalledWith(42, "Generating response…", {
+      entities: [{ type: "italic", offset: 0, length: "Generating response…".length }],
+    });
+  });
 
-      // Overflow commit edited message 1 in place with chunk 1; tail is held until finalize.
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "edit", messageId: 1, text: para1 },
-      ]);
+  it("settles pin_message to null on a no-text turn with a generation-status lead-in (AC15)", async () => {
+    const { channel, api } = await startChannel();
 
-      push({ kind: "result", stopReason: "done" });
-      end();
-      await responding;
+    channel.status("Generating response…");
+    const { events, push, end } = pushableStream();
+    const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
+    await settle();
 
-      expect(calls.filter((call) => call.type !== "action")).toEqual([
-        { type: "send", text: "Generating response…" },
-        { type: "edit", messageId: 1, text: para1 },
-        { type: "send", text: para2 },
-      ]);
-    }
+    const pin = channel.requestPin();
+    push({ kind: "tool-start", toolCallId: "p1", toolName: "pin_message", args: {} });
+    await expect(pin).resolves.toBeNull();
+    expect(api.pinChatMessage).not.toHaveBeenCalled();
+
+    push({ kind: "result", stopReason: "done" });
+    end();
+    await responding;
+  });
+
+  it("anchors a text-only decision header above streamed body on the reclaimed lead-in (AC16)", async () => {
+    const { channel, calls } = await startChannel();
+
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Answer body." },
+        { kind: "result", stopReason: "done" },
+      ]),
+      header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
+    });
+
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "edit", messageId: 1, text: rendered("_📌 Checkpoint set — parked_") },
+      {
+        type: "edit",
+        messageId: 1,
+        text: rendered("_📌 Checkpoint set — parked_\n\nAnswer body."),
+      },
+    ]);
+  });
+
+  it("keeps the lead-in carrying a text-only header on a no-text turn (AC16)", async () => {
+    const { channel, calls } = await startChannel();
+
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([{ kind: "result", stopReason: "done" }]),
+      header: { label: "📌 Checkpoint set", note: "parked", rollbackable: true },
+    });
+
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "edit", messageId: 1, text: rendered("_📌 Checkpoint set — parked_") },
+    ]);
+  });
+
+  it("omits text header prefix and applies emoji reaction after finalize for reaction-bearing headers (AC16)", async () => {
+    const { channel, api, calls } = await startChannel();
+
+    channel.status("Generating response…");
+    await channel.respond({
+      message: textMessage("telegram", "hi"),
+      events: stream([
+        { kind: "text", text: "Fresh topic answer." },
+        { kind: "result", stopReason: "done" },
+      ]),
+      header: { label: "🆕 New topic", note: "fresh", rollbackable: true, reaction: "🔥" },
+    });
+
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "edit", messageId: 1, text: "Fresh topic answer." },
+    ]);
+    expect(api.setMessageReaction).toHaveBeenCalledWith(42, 1, [{ type: "emoji", emoji: "🔥" }]);
+  });
+
+  it("commits chunk 1 onto the reclaimed lead-in and sends the tail as message 2 on >4096-char overflow (AC16)", async () => {
+    const { channel, calls } = await startChannel();
+
+    channel.status("Generating response…");
+    const para1 = "A".repeat(3000);
+    const para2 = "B".repeat(2000);
+    const { events, push, end } = pushableStream();
+    const responding = channel.respond({ message: textMessage("telegram", "hi"), events });
+    await settle();
+
+    push({ kind: "text", text: `${para1}\n\n${para2}` });
+    await settle();
+
+    // Overflow commit edited message 1 in place with chunk 1; tail is held until finalize.
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "edit", messageId: 1, text: para1 },
+    ]);
+
+    push({ kind: "result", stopReason: "done" });
+    end();
+    await responding;
+
+    expect(messageCalls(calls)).toEqual([
+      { type: "send", text: "Generating response…" },
+      { type: "edit", messageId: 1, text: para1 },
+      { type: "send", text: para2 },
+    ]);
   });
 });
