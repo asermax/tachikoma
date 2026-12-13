@@ -2,12 +2,20 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { Api, ClassifierApi, ClassifierModel, Model } from "@earendil-works/pi-ai";
+import type { Api, ClassifierApi, ClassifierModel, Model, Usage } from "@earendil-works/pi-ai";
 import {
+  type AgentSession,
+  type CreateAgentSessionOptions,
+  createAgentSession,
+  DefaultResourceLoader,
   type ExtensionAPI,
   type ExtensionContext,
+  type ExtensionFactory,
   ModelRegistry,
   ModelRuntime,
+  type SessionBeforeCompactEvent,
+  SessionManager,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { type Mock, type MockInstance, vi } from "vitest";
 
@@ -202,4 +210,97 @@ export const offlineRuntime = async (
     dir,
     dispose: () => rm(dir, { recursive: true, force: true }),
   };
+};
+
+/** Zeroed pi-ai token/cost usage for scripted offline provider streams. */
+export const ZERO_USAGE: Usage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, total: 0 },
+};
+
+/** Pinned model from pi's built-in catalog used by offline session suites. */
+const DEFAULT_OFFLINE_MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
+
+/** Resolve a pinned catalog model from an offline runtime, failing fast if absent. */
+export const offlineCatalogModel = (
+  runtime: OfflineRuntime,
+  ref: { provider: string; id: string } = DEFAULT_OFFLINE_MODEL,
+): Model<Api> => {
+  const resolved = runtime.runtime.getModel(ref.provider, ref.id);
+  if (resolved == null) {
+    throw new Error(`pi's built-in catalog has no ${ref.provider}/${ref.id}`);
+  }
+  return resolved;
+};
+
+/**
+ * Answers pi's compaction hook with a ready-made summary so no summary request reaches the
+ * scripted provider stand-in.
+ */
+export const cannedCompaction =
+  (summary = "Earlier conversation."): ExtensionFactory =>
+  (pi) => {
+    pi.on("session_before_compact", (event: SessionBeforeCompactEvent) => ({
+      compaction: {
+        summary,
+        firstKeptEntryId: event.preparation.firstKeptEntryId,
+        tokensBefore: event.preparation.tokensBefore,
+      },
+    }));
+  };
+
+export type OfflineSessionSettings = NonNullable<Parameters<typeof SettingsManager.inMemory>[0]>;
+
+export interface OfflineSessionOptions {
+  runtime: OfflineRuntime;
+  model: Model<Api>;
+  streamFunction: AgentSession["agent"]["streamFunction"];
+  cwd?: string;
+  sessionManager?: SessionManager;
+  settings?: OfflineSessionSettings;
+  extensionFactories?: ExtensionFactory[];
+  tools?: CreateAgentSessionOptions["tools"];
+  customTools?: CreateAgentSessionOptions["customTools"];
+}
+
+/**
+ * Open a real pi `AgentSession` isolated from disk discovery (no user extensions, skills,
+ * context files, prompt templates, or themes), bind its extensions, and install `streamFunction`.
+ */
+export const openOfflineSession = async (options: OfflineSessionOptions): Promise<AgentSession> => {
+  const cwd = options.cwd ?? options.runtime.dir;
+  const settings = SettingsManager.inMemory(options.settings ?? {});
+  const loader = new DefaultResourceLoader({
+    cwd,
+    agentDir: options.runtime.dir,
+    settingsManager: settings,
+    extensionFactories: options.extensionFactories ?? [],
+    noExtensions: true,
+    noSkills: true,
+    noContextFiles: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    systemPromptOverride: () => "You are a test assistant.",
+  });
+  await loader.reload();
+
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir: options.runtime.dir,
+    model: options.model,
+    tools: options.tools ?? [],
+    ...(options.customTools != null ? { customTools: options.customTools } : {}),
+    resourceLoader: loader,
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
+    settingsManager: settings,
+    modelRuntime: options.runtime.runtime,
+  });
+  await session.bindExtensions({});
+
+  session.agent.streamFunction = options.streamFunction;
+  return session;
 };

@@ -3,19 +3,11 @@ import {
   type AssistantMessage,
   createAssistantMessageEventStream,
   type Model,
-  type Usage,
 } from "@earendil-works/pi-ai";
 import type {
   AgentSession,
   ExtensionFactory,
-  SessionBeforeCompactEvent,
   ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
-  SessionManager,
-  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -24,7 +16,15 @@ import { streamPrompt } from "../../src/agent/adapter.ts";
 import type { AgentEvent } from "../../src/domain/agent-events.ts";
 import { type StreamApi, StreamRenderer } from "../../src/extensions/telegram/streaming.ts";
 import { fakeLogger } from "../git/helpers.ts";
-import { type OfflineRuntime, offlineRuntime } from "./helpers.ts";
+import {
+  cannedCompaction,
+  type OfflineRuntime,
+  type OfflineSessionSettings,
+  offlineCatalogModel,
+  offlineRuntime,
+  openOfflineSession,
+  ZERO_USAGE,
+} from "./helpers.ts";
 
 /**
  * An exchange's turn boundaries on pi's real session machinery.
@@ -42,21 +42,7 @@ import { type OfflineRuntime, offlineRuntime } from "./helpers.ts";
  * renderer runs over a recording API so each case can state what the user would read.
  */
 
-/** A model from pi's built-in catalog. The version is pinned, so the entry is stable. */
-const MODEL = { provider: "anthropic", id: "claude-sonnet-5-5" } as const;
-
 const log = fakeLogger();
-
-const USAGE: Usage = {
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, total: 0 },
-};
-
-type SessionSettings = NonNullable<Parameters<typeof SettingsManager.inMemory>[0]>;
 
 type Reply =
   /** A completed answer; `holdUntil` keeps the request open after its text streamed. */
@@ -85,7 +71,7 @@ const scriptedProvider = (replies: readonly Reply[]): AgentSession["agent"]["str
       api: model.api,
       provider: model.provider,
       model: model.id,
-      usage: USAGE,
+      usage: ZERO_USAGE,
       stopReason: "stop",
       timestamp: Date.now(),
     };
@@ -153,7 +139,7 @@ const scriptedProvider = (replies: readonly Reply[]): AgentSession["agent"]["str
 
     const message: AssistantMessage =
       reply.kind === "truncated"
-        ? { ...withText(reply.text), stopReason: "length", usage: { ...USAGE, output: 5 } }
+        ? { ...withText(reply.text), stopReason: "length", usage: { ...ZERO_USAGE, output: 5 } }
         : withText(reply.text);
 
     if (reply.kind === "text" && reply.holdUntil != null) {
@@ -187,23 +173,9 @@ const echoTool: ToolDefinition<typeof echoParameters> = {
   }),
 };
 
-/**
- * Answers pi's compaction hook with a ready-made summary, so no summary request reaches the
- * stand-in: the case is about the retry that follows the compaction, not the summary.
- */
-const cannedCompaction: ExtensionFactory = (pi) => {
-  pi.on("session_before_compact", (event: SessionBeforeCompactEvent) => ({
-    compaction: {
-      summary: "Earlier conversation.",
-      firstKeptEntryId: event.preparation.firstKeptEntryId,
-      tokensBefore: event.preparation.tokensBefore,
-    },
-  }));
-};
-
 interface SessionOptions {
   replies: readonly Reply[];
-  settings?: SessionSettings;
+  settings?: OfflineSessionSettings;
   extensionFactories?: ExtensionFactory[];
 }
 
@@ -218,35 +190,15 @@ const openSessions: AgentSession[] = [];
 const openSession = async (options: SessionOptions): Promise<AgentSession> => {
   // pi's turn auto-retry stays on, as it is for a main session; the backoff is 1 ms so a retried
   // request follows at once.
-  const settings = SettingsManager.inMemory({ retry: { baseDelayMs: 1 }, ...options.settings });
-  const loader = new DefaultResourceLoader({
-    cwd: runtime.dir,
-    agentDir: runtime.dir,
-    settingsManager: settings,
-    extensionFactories: options.extensionFactories ?? [],
-    noExtensions: true,
-    noSkills: true,
-    noContextFiles: true,
-    noPromptTemplates: true,
-    noThemes: true,
-    systemPromptOverride: () => "You are a test assistant.",
-  });
-  await loader.reload();
-
-  const { session } = await createAgentSession({
-    cwd: runtime.dir,
-    agentDir: runtime.dir,
+  const session = await openOfflineSession({
+    runtime,
     model,
+    streamFunction: scriptedProvider(options.replies),
+    settings: { retry: { baseDelayMs: 1 }, ...options.settings },
+    extensionFactories: options.extensionFactories,
     tools: ["echo"],
     customTools: [echoTool],
-    resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(runtime.dir),
-    settingsManager: settings,
-    modelRuntime: runtime.runtime,
   });
-  await session.bindExtensions({});
-
-  session.agent.streamFunction = scriptedProvider(options.replies);
   openSessions.push(session);
   return session;
 };
@@ -328,11 +280,7 @@ describe("streamPrompt on pi's session: turn boundaries inside one exchange", ()
   beforeAll(async () => {
     // The credential on disk only satisfies `prompt()`'s auth preflight.
     runtime = await offlineRuntime({ anthropic: { type: "api_key", key: "test" } });
-    const resolved = runtime.runtime.getModel(MODEL.provider, MODEL.id);
-    if (resolved == null) {
-      throw new Error(`pi's built-in catalog has no ${MODEL.provider}/${MODEL.id}`);
-    }
-    model = resolved;
+    model = offlineCatalogModel(runtime);
   });
 
   afterAll(() => runtime.dispose());
@@ -431,7 +379,7 @@ describe("streamPrompt on pi's session: turn boundaries inside one exchange", ()
       ],
       // Compaction needs something to summarize: a tiny keep window, and an earlier exchange.
       settings: { compaction: { enabled: true, reserveTokens: 1, keepRecentTokens: 1 } },
-      extensionFactories: [cannedCompaction],
+      extensionFactories: [cannedCompaction()],
     });
     await session.prompt("an earlier exchange");
 
