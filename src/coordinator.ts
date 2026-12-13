@@ -47,6 +47,12 @@ type TrunkCloseVisibility = "transient" | "lifecycle";
 
 /** What a caller can tune on the coordinator beyond the collaborators it is wired to. */
 export interface CoordinatorOptions {
+  /** Clock source (`() => new Date()` by default, pinned in tests). */
+  now?: () => Date;
+  /** Milliseconds a bare arg-command waits for its argument before the pending prompt expires (R9). */
+  pendingInputTtlMs?: number;
+  /** How long the final notification turn before a restart may run before it is abandoned. */
+  finalTurnTimeoutMs?: number;
   /**
    * Status lines announcing that a response is being generated; one is picked at random per
    * exchange. Unset uses `DEFAULT_GENERATING_STATUSES`, and so does a list with nothing usable in it.
@@ -149,9 +155,6 @@ export class Coordinator {
     events: EventBus,
     log: Logger,
     timezone: string | undefined,
-    now: () => Date = () => new Date(),
-    pendingInputTtlMs: number = DEFAULT_PENDING_INPUT_TTL_MS,
-    finalTurnTimeoutMs: number = FINAL_TURN_TIMEOUT_MS,
     options: CoordinatorOptions = {},
   ) {
     this.trunkState = trunkState;
@@ -161,9 +164,9 @@ export class Coordinator {
     this.events = events;
     this.log = log;
     this.timezone = timezone;
-    this.now = now;
-    this.pendingInputTtlMs = pendingInputTtlMs;
-    this.finalTurnTimeoutMs = finalTurnTimeoutMs;
+    this.now = options.now ?? (() => new Date());
+    this.pendingInputTtlMs = options.pendingInputTtlMs ?? DEFAULT_PENDING_INPUT_TTL_MS;
+    this.finalTurnTimeoutMs = options.finalTurnTimeoutMs ?? FINAL_TURN_TIMEOUT_MS;
     this.generatingStatuses = normalizeGeneratingStatuses(options.generatingStatuses, log);
     this.random = options.random ?? Math.random;
   }

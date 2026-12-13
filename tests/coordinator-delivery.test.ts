@@ -62,17 +62,10 @@ const makeCoordinator = (
 ) => {
   const log = createFakeLog();
   const trunkState = new TrunkState(new KeyValueState(db, "trunk"));
-  const coordinator = new Coordinator(
-    trunkState,
-    agent,
-    regs,
-    new EventBus(log),
-    log,
-    "UTC",
+  const coordinator = new Coordinator(trunkState, agent, regs, new EventBus(log), log, "UTC", {
     now,
-    undefined,
     finalTurnTimeoutMs,
-  );
+  });
 
   return { coordinator, trunkState, log };
 };

@@ -256,18 +256,11 @@ const setupCoordinator = async (
   const regs = createRegistrations();
   const events = new EventBus(log);
   const agent = { open: vi.fn().mockResolvedValue(session) } as unknown as AgentManager;
-  const coordinator = new Coordinator(
-    trunkState,
-    agent,
-    regs,
-    events,
-    log,
-    "UTC",
-    () => new Date("2026-12-13T12:00:00Z"),
-    undefined,
-    undefined,
-    { generatingStatuses, random: () => 0 },
-  );
+  const coordinator = new Coordinator(trunkState, agent, regs, events, log, "UTC", {
+    now: () => new Date("2026-12-13T12:00:00Z"),
+    generatingStatuses,
+    random: () => 0,
+  });
 
   const { channel, calls } = makeRecordingTelegram(pushNotifications);
   coordinator.attachChannel(channel);

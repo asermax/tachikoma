@@ -93,18 +93,10 @@ const makeCoordinator = (
   const log = createFakeLog();
   const trunkState = new TrunkState(new KeyValueState(db, "trunk"));
   const events = new EventBus(log);
-  const coordinator = new Coordinator(
-    trunkState,
-    agent,
-    regs,
-    events,
-    log,
-    timezone,
+  const coordinator = new Coordinator(trunkState, agent, regs, events, log, timezone, {
     now,
-    undefined,
-    undefined,
-    options,
-  );
+    ...options,
+  });
 
   return { coordinator, trunkState, events, log };
 };

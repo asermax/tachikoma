@@ -123,16 +123,10 @@ const startHarness = (
   const events = new EventBus(log);
   const session = createSession();
   const agent = createAgent(session);
-  const coordinator = new Coordinator(
-    trunkState,
-    agent,
-    regs,
-    events,
-    log,
-    "UTC",
-    overrides.now ?? (() => new Date()),
-    overrides.ttlMs ?? 120_000,
-  );
+  const coordinator = new Coordinator(trunkState, agent, regs, events, log, "UTC", {
+    now: overrides.now,
+    pendingInputTtlMs: overrides.ttlMs ?? 120_000,
+  });
   const status = vi.fn();
   const deliver = vi.fn(async () => {});
   coordinator.attachChannel(createChannel({ status, deliver }));
