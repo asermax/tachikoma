@@ -167,6 +167,8 @@ export class TelegramChannel implements Channel {
   private lastInboundId: number | null = null;
   private lastOutboundId: number | null = null;
   private activeRenderer: StreamRenderer | null = null;
+  /** True while `respond()`'s typing refresh loop is active, so preparation status calls skip redundant typing pings. */
+  private typingActive = false;
   /**
    * Rendezvous between the `pin_message` tool and this channel's event loop. The tool runs
    * mid-exchange, so its `execute()` awaits `requestPin()`; the channel performs the inline pin
@@ -576,17 +578,17 @@ export class TelegramChannel implements Channel {
     // streaming loop. This keeps the lock free during preparation (including pre-run
     // compaction, before_agent_start skill detection, and the coordinator's generation
     // status) so status() calls can send or edit the lead-in without queueing behind
-    // respond(). status() drives showLeadIn fire-and-forget, so startStreamingRenderer
-    // claims the seed under the same FIFO mutex — strictly behind any in-flight lead-in
-    // send/edit — guaranteeing the streamed response reclaims it (or deletes it on a
-    // no-text turn) instead of orphaning it.
+    // respond(). status() runs fire-and-forget under the send mutex, so
+    // startStreamingRenderer claims the seed under the same FIFO mutex — strictly behind
+    // any in-flight lead-in send/edit — guaranteeing the streamed response reclaims it
+    // (or deletes it on a no-text turn) instead of orphaning it.
     const startedAt = Date.now();
     let notifyingToolUsed = false;
     // Reset the pin rendezvous for this exchange (clears any state an aborted prior exchange
     // left behind). The pin is performed inline at the pin_message tool-start, not at finalize.
     this.resetPinRendezvous();
 
-    const reaction = header?.reaction;
+    this.typingActive = true;
     const stopTyping = startTyping(this.bot.api, this.options.chatId, log);
     let renderer: StreamRenderer | null = null;
 
@@ -653,8 +655,13 @@ export class TelegramChannel implements Channel {
             break;
         }
       }
-    } finally {
+    } catch (error) {
+      // Abnormal exit never reaches finalizeResponse; release the renderer so follow-up
+      // status calls return to the lead-in path instead of hitting a dead renderer.
       this.activeRenderer = null;
+      throw error;
+    } finally {
+      this.typingActive = false;
       stopTyping();
     }
 
@@ -673,6 +680,7 @@ export class TelegramChannel implements Channel {
     // only known after finalize (past the push-notification copy-delete), so react to it here, best-effort.
     // An empty turn finalizes to null — fall back to the header label as a one-off italic message so the
     // boundary still surfaces (matching the old header-only send) instead of being dropped silently.
+    const reaction = header?.reaction;
     if (reaction != null) {
       if (outboundId != null) {
         await this.reactToMessage(outboundId, reaction, log);
@@ -714,12 +722,11 @@ export class TelegramChannel implements Channel {
   /**
    * Claim the preparation lead-in (if any), construct and configure the per-exchange
    * streaming renderer, and publish it under one brief send-mutex hold. status() sends
-   * preparation and generation lead-in lines fire-and-forget (showLeadIn is async and not
-   * awaited by status()), so a lead-in send/edit can still be in flight when agent_start
-   * arrives. Claiming here, serialized FIFO behind showLeadIn, guarantees we see the
-   * settled lead-in id (if any) and reclaim or delete it instead of orphaning it — while
-   * keeping StreamRenderer's lastEditAt at 0 so an immediate tool-start or status is never
-   * dropped by EDIT_THROTTLE_MS.
+   * preparation and generation lead-in lines fire-and-forget under this mutex, so a lead-in
+   * send/edit can still be in flight when agent_start arrives. Claiming here, serialized FIFO
+   * behind queued status() calls, guarantees we see the settled lead-in id (if any) and
+   * reclaim or delete it instead of orphaning it — while keeping StreamRenderer's lastEditAt
+   * at 0 so an immediate tool-start or status is never dropped by EDIT_THROTTLE_MS.
    */
   private async startStreamingRenderer(
     header: DecisionHeader | undefined,
@@ -739,7 +746,7 @@ export class TelegramChannel implements Channel {
         this.options.intensiveWorkThreshold,
       );
       // Anchor a text-only turn-scoped decision header before publishing activeRenderer so
-      // every edit (including any queued showLeadIn that delegates right after this lock)
+      // every edit (including any queued status() that delegates right after this lock)
       // recomposes it (KD9). Reaction-bearing headers surface as a reaction after finalize
       // instead of italic text, so no text header is attached here.
       if (header != null && header.reaction == null) created.setHeader(header);
@@ -755,6 +762,10 @@ export class TelegramChannel implements Channel {
     log: Logger,
   ): Promise<{ outboundId: number | null; chunks: SentChunk[] }> {
     return this.mutex.run(async () => {
+      // Clear activeRenderer inside the send mutex so any status() queued ahead of finalize
+      // still delegates to this renderer (and gets overwritten by finalize) instead of spawning
+      // an orphaned lead-in message right before finalize runs.
+      this.activeRenderer = null;
       const id = await renderer.finalize();
 
       // Telegram edits never notify, so a streamed response — edited in place as
@@ -876,22 +887,31 @@ export class TelegramChannel implements Channel {
     });
   }
 
+  /**
+   * Surface a status line through the send mutex — the single synchronization boundary for
+   * `leadInMessageId` ↔ `activeRenderer`. While a streaming renderer is active, delegates to
+   * its transient line; otherwise updates the single provisional lead-in message (created on
+   * the first line and edited in place thereafter, reclaimed or deleted by `respond()`),
+   * pinging typing only when `respond()`'s typing refresh loop isn't already running.
+   */
   status(text: string): void {
-    const renderer = this.activeRenderer;
+    void this.mutex.run(async () => {
+      if (this.activeRenderer != null) {
+        try {
+          await this.activeRenderer.showTransient(text);
+        } catch (error) {
+          this.log().debug({ err: error }, "status rendering failed");
+        }
+        return;
+      }
 
-    if (renderer != null) {
-      void renderer
-        .showTransient(text)
-        .catch((error) => this.log().debug({ err: error }, "status rendering failed"));
-      return;
-    }
-
-    // Preparation phase (no streaming renderer yet): keep the typing indicator
-    // alive and surface the line on a provisional lead-in message that respond()
-    // hands to the StreamRenderer — so the streamed response replaces it (or
-    // deletes it when the exchange yields no text).
-    this.pingTyping();
-    void this.showLeadIn(text);
+      if (!this.typingActive) this.pingTyping();
+      try {
+        this.leadInMessageId = await this.upsertDedicatedMessage(this.leadInMessageId, text);
+      } catch (error) {
+        this.log().warn({ err: error }, "lead-in status failed");
+      }
+    });
   }
 
   /** One-shot typing action to signal liveness on receipt or during preparation. */
@@ -931,34 +951,6 @@ export class TelegramChannel implements Channel {
     }
     await editWithFallback(this.bot.api, this.options.chatId, messageId, payload, this.log());
     return messageId;
-  }
-
-  /**
-   * Surface a preparation or generation status line on a single provisional message, created
-   * on the first call and edited in place thereafter. Serialized through the send mutex so it
-   * orders cleanly behind any in-flight send; startStreamingRenderer claims this id under that
-   * same FIFO mutex, so the streamed response reclaims it (or deletes it on a no-text turn)
-   * and the lead-in never lingers across an exchange. If a renderer took over while this call
-   * waited on the mutex, delegate to its transient line rather than spawning an orphaned
-   * second lead-in message.
-   */
-  private async showLeadIn(text: string): Promise<void> {
-    await this.mutex.run(async () => {
-      if (this.activeRenderer != null) {
-        try {
-          await this.activeRenderer.showTransient(text);
-        } catch (error) {
-          this.log().warn({ err: error }, "lead-in status failed");
-        }
-        return;
-      }
-
-      try {
-        this.leadInMessageId = await this.upsertDedicatedMessage(this.leadInMessageId, text);
-      } catch (error) {
-        this.log().warn({ err: error }, "lead-in status failed");
-      }
-    });
   }
 
   /**
