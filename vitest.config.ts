@@ -3,6 +3,8 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     include: ["tests/**/*.test.ts"],
+    globalSetup: ["tests/setup/temp-dir-global.ts"],
+    setupFiles: ["tests/setup/temp-dir-file.ts"],
     coverage: {
       provider: "v8",
       all: true,
