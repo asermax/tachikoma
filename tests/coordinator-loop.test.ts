@@ -2009,53 +2009,86 @@ const scriptedSession = (
 };
 
 describe("generation status", () => {
-  it("always emits a generation status via Coordinator.status() on agent_start even with no prior preparation status", async () => {
-    const session = scriptedSession((emit) => {
+  const agentStartSession = () =>
+    scriptedSession((emit) => {
       emit({ type: "agent_start" });
-      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
     });
 
-    const { coordinator, events } = makeCoordinator(
+  const runGenerationExchanges = async (
+    config: {
+      session?: FakeSession;
+      agent?: AgentManager;
+      regs?: Registrations;
+      options?: CoordinatorOptions;
+      messages?: string[];
+      setup?: (ctx: ReturnType<typeof makeCoordinator>) => void;
+    } = {},
+  ) => {
+    const built = makeCoordinator(
       db,
-      createAgent(session),
-      createRegistrations(),
-      () => new Date(),
+      config.agent ?? createAgent(config.session ?? agentStartSession()),
+      config.regs,
+      config.options?.now,
       "UTC",
-      { random: () => 0 },
+      config.options,
     );
+    config.setup?.(built);
 
     const busStatuses: string[] = [];
-    events.on<{ text: string }>("status", ({ text }) => {
+    built.events.on<{ text: string }>("status", ({ text }) => {
       busStatuses.push(text);
     });
 
     const channelStatuses: string[] = [];
-    let finished = false;
-    coordinator.attachChannel(
+    const messages = config.messages ?? ["hi"];
+    let exchanges = 0;
+    built.coordinator.attachChannel(
       createChannel({
         status: vi.fn((text: string) => {
           channelStatuses.push(text);
         }),
         respond: vi.fn(async (exchange: Exchange) => {
           await drainExchange(exchange);
-          finished = true;
+          exchanges += 1;
         }),
       }),
     );
 
     const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
+    const loop = built.coordinator.run(controller.signal);
 
-    coordinator.submit(textMsg("hello"));
-    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
+    for (const text of messages) built.coordinator.submit(textMsg(text));
+    await vi.waitFor(() => expect(exchanges).toBe(messages.length), { interval: 1 });
+
+    // Snapshot before abort so shutdown statuses ("Wrapping up…", "Done") stay out of exchange results.
+    const snapshot = {
+      channelStatuses: [...channelStatuses],
+      busStatuses: [...busStatuses],
+      log: built.log,
+    };
+
+    controller.abort();
+    await loop;
+
+    return snapshot;
+  };
+
+  it("always emits a generation status via Coordinator.status() on agent_start even with no prior preparation status", async () => {
+    const session = scriptedSession((emit) => {
+      emit({ type: "agent_start" });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
+    });
+
+    const { channelStatuses, busStatuses } = await runGenerationExchanges({
+      session,
+      options: { random: () => 0 },
+      messages: ["hello"],
+    });
 
     // Even without boundary/skill preparation, the first entry of DEFAULT_GENERATING_STATUSES fires
     // through both the EventBus and channel.status().
     expect(channelStatuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
     expect(busStatuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
-
-    controller.abort();
-    await loop;
   });
 
   it("emits the generation status after prior preparation statuses including middleware and stale-trunk close", async () => {
@@ -2076,148 +2109,63 @@ describe("generation status", () => {
     } as unknown as AgentManager;
 
     const regs = createRegistrations();
-    const statuses: string[] = [];
-    regs.inboundMiddleware.push(async (_message, _ctx, next) => {
-      coordinator.status("Starting a new topic");
-      await next();
-    });
-
-    const { coordinator, trunkState } = makeCoordinator(
-      db,
+    const { channelStatuses } = await runGenerationExchanges({
       agent,
       regs,
-      () => new Date("2026-06-15T10:00:00Z"),
-      "UTC",
-      { generatingStatuses: ["Crafting reply…"], random: () => 0 },
-    );
-    trunkState.promoteToActive({
-      sessionFile: staleFile,
-      day: "2026-06-14",
-      openedAt: "2026-06-14T10:00:00Z",
+      options: {
+        now: () => new Date("2026-06-15T10:00:00Z"),
+        generatingStatuses: ["Crafting reply…"],
+        random: () => 0,
+      },
+      messages: ["good morning"],
+      setup: ({ coordinator, trunkState }) => {
+        regs.inboundMiddleware.push(async (_message, _ctx, next) => {
+          coordinator.status("Starting a new topic");
+          await next();
+        });
+        trunkState.promoteToActive({
+          sessionFile: staleFile,
+          day: "2026-06-14",
+          openedAt: "2026-06-14T10:00:00Z",
+        });
+      },
     });
 
-    let finished = false;
-    coordinator.attachChannel(
-      createChannel({
-        status: vi.fn((text: string) => {
-          statuses.push(text);
-        }),
-        respond: vi.fn(async (exchange: Exchange) => {
-          await drainExchange(exchange);
-          finished = true;
-        }),
-      }),
-    );
-
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
-
-    coordinator.submit(textMsg("good morning"));
-    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
-
-    expect(statuses).toEqual([
+    expect(channelStatuses).toEqual([
       "Closing yesterday's trunk…",
       "Starting a new topic",
       "Crafting reply…",
     ]);
-
-    controller.abort();
-    await loop;
   });
 
   it("picks from configured custom statuses via random, trims entries, drops blanks, and clamps random() === 1", async () => {
     const picks = [0, 0.5, 1];
     let pickIndex = 0;
-    const session = scriptedSession((emit) => {
-      emit({ type: "agent_start" });
-    });
 
-    const { coordinator, log } = makeCoordinator(
-      db,
-      createAgent(session),
-      createRegistrations(),
-      () => new Date(),
-      "UTC",
-      {
+    const { channelStatuses, log } = await runGenerationExchanges({
+      options: {
         generatingStatuses: ["  Alpha_1…  ", "", "   ", "Beta *2*…", "Gamma…"],
         random: () => picks[pickIndex++] ?? 0,
       },
-    );
-
-    const statuses: string[] = [];
-    let exchanges = 0;
-    coordinator.attachChannel(
-      createChannel({
-        status: vi.fn((text: string) => {
-          statuses.push(text);
-        }),
-        respond: vi.fn(async (exchange: Exchange) => {
-          await drainExchange(exchange);
-          exchanges += 1;
-        }),
-      }),
-    );
-
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
-
-    coordinator.submit(textMsg("one"));
-    coordinator.submit(textMsg("two"));
-    coordinator.submit(textMsg("three"));
-    await vi.waitFor(() => expect(exchanges).toBe(3), { interval: 1 });
+      messages: ["one", "two", "three"],
+    });
 
     // 0 → first entry, 0.5 → middle entry, 1 → clamped to last entry (never undefined).
-    expect(statuses).toEqual(["Alpha_1…", "Beta *2*…", "Gamma…"]);
+    expect(channelStatuses).toEqual(["Alpha_1…", "Beta *2*…", "Gamma…"]);
     expect(log.warn).not.toHaveBeenCalled();
-
-    controller.abort();
-    await loop;
   });
 
   it("warns at construction and falls back to defaults when generatingStatuses is empty or all blank", async () => {
     for (const configured of [[], ["", "   "]]) {
-      const session = scriptedSession((emit) => {
-        emit({ type: "agent_start" });
+      const { channelStatuses, log } = await runGenerationExchanges({
+        options: { generatingStatuses: configured, random: () => 0 },
       });
-
-      const { coordinator, log } = makeCoordinator(
-        db,
-        createAgent(session),
-        createRegistrations(),
-        () => new Date(),
-        "UTC",
-        { generatingStatuses: configured, random: () => 0 },
-      );
 
       expect(log.warn).toHaveBeenCalledWith(
         { configured },
         "no usable generating status line — using the defaults",
       );
-
-      const statuses: string[] = [];
-      let finished = false;
-      coordinator.attachChannel(
-        createChannel({
-          status: vi.fn((text: string) => {
-            statuses.push(text);
-          }),
-          respond: vi.fn(async (exchange: Exchange) => {
-            await drainExchange(exchange);
-            finished = true;
-          }),
-        }),
-      );
-
-      const controller = new AbortController();
-      const loop = coordinator.run(controller.signal);
-
-      coordinator.submit(textMsg("hi"));
-      await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
-
-      expect(statuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
-
-      controller.abort();
-      await loop;
+      expect(channelStatuses).toEqual([DEFAULT_GENERATING_STATUSES[0]]);
     }
   });
 
@@ -2239,39 +2187,12 @@ describe("generation status", () => {
       });
     });
 
-    const { coordinator } = makeCoordinator(
-      db,
-      createAgent(session),
-      createRegistrations(),
-      () => new Date(),
-      "UTC",
-      { generatingStatuses: ["Generating response…"] },
-    );
+    const { channelStatuses } = await runGenerationExchanges({
+      session,
+      options: { generatingStatuses: ["Generating response…"] },
+    });
 
-    const statuses: string[] = [];
-    let finished = false;
-    coordinator.attachChannel(
-      createChannel({
-        status: vi.fn((text: string) => {
-          statuses.push(text);
-        }),
-        respond: vi.fn(async (exchange: Exchange) => {
-          await drainExchange(exchange);
-          finished = true;
-        }),
-      }),
-    );
-
-    const controller = new AbortController();
-    const loop = coordinator.run(controller.signal);
-
-    coordinator.submit(textMsg("hi"));
-    await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
-
-    expect(statuses).toEqual(["Generating response…"]);
-
-    controller.abort();
-    await loop;
+    expect(channelStatuses).toEqual(["Generating response…"]);
   });
 
   it("does not emit a generation status when prompt rejects or ends before agent_start", async () => {
@@ -2283,37 +2204,12 @@ describe("generation status", () => {
     });
 
     for (const session of [rejectingSession, commandSession]) {
-      const { coordinator } = makeCoordinator(
-        db,
-        createAgent(session),
-        createRegistrations(),
-        () => new Date(),
-        "UTC",
-        { generatingStatuses: ["Generating response…"] },
-      );
+      const { channelStatuses } = await runGenerationExchanges({
+        session,
+        options: { generatingStatuses: ["Generating response…"] },
+      });
 
-      const status = vi.fn();
-      let finished = false;
-      coordinator.attachChannel(
-        createChannel({
-          status,
-          respond: vi.fn(async (exchange: Exchange) => {
-            await drainExchange(exchange);
-            finished = true;
-          }),
-        }),
-      );
-
-      const controller = new AbortController();
-      const loop = coordinator.run(controller.signal);
-
-      coordinator.submit(textMsg("hi"));
-      await vi.waitFor(() => expect(finished).toBe(true), { interval: 1 });
-
-      expect(status).not.toHaveBeenCalled();
-
-      controller.abort();
-      await loop;
+      expect(channelStatuses).toEqual([]);
     }
   });
 
@@ -2333,14 +2229,9 @@ describe("generation status", () => {
       await next();
     });
 
-    const { coordinator } = makeCoordinator(
-      db,
-      createAgent(session),
-      regs,
-      () => new Date(),
-      "UTC",
-      { generatingStatuses: ["Generating response…"] },
-    );
+    const { coordinator } = makeCoordinator(db, createAgent(session), regs, undefined, "UTC", {
+      generatingStatuses: ["Generating response…"],
+    });
 
     const status = vi.fn();
     const deliver = vi.fn(async () => {});
@@ -2382,14 +2273,10 @@ describe("generation status", () => {
   });
 
   it("routes the generation status to channel.status() (not shutdownStatus()) for system-origin digests and the final restart turn", async () => {
-    const session = scriptedSession((emit) => {
-      emit({ type: "agent_start" });
-    });
-
     const { coordinator } = makeCoordinator(
       db,
-      createAgent(session),
-      createRegistrations(),
+      createAgent(agentStartSession()),
+      undefined,
       () => new Date("2026-06-15T10:00:00Z"),
       "UTC",
       { generatingStatuses: ["Generating response…"] },
