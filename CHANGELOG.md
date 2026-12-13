@@ -1,3 +1,11 @@
+# [3.89.0](https://github.com/asermax/tachikoma/compare/v3.88.0...v3.89.0) (2026-12-13)
+
+
+### Features
+
+* **coordinator:** announce response generation with a status line ([390e96e](https://github.com/asermax/tachikoma/commit/390e96ef1066925dd9f1041a9503666b12604f82))
+* **telegram:** hand the lead-in to the generation status ([2ddccc9](https://github.com/asermax/tachikoma/commit/2ddccc957ee5b98bd43977ad2d9f354d17f55ee6))
+
 # [3.88.0](https://github.com/asermax/tachikoma/compare/v3.87.2...v3.88.0) (2026-12-11)
 
 
