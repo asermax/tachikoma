@@ -13,13 +13,20 @@ import {
   retainedFiles,
 } from "../src/log.ts";
 
+/**
+ * The part of a pino destination `closeFileStreams` uses: the SonicBoom behind a file sink.
+ * A stream that owns no descriptor (pino-pretty's transform) has no `fd`.
+ */
 interface ClosableStream {
   fd?: number;
-  destroyed?: boolean;
-  destroy?: () => void;
-  once?: (event: string, listener: () => void) => void;
-  off?: (event: string, listener: () => void) => void;
+  destroyed: boolean;
+  destroy(): void;
+  once(event: "close" | "error", listener: () => void): unknown;
+  off(event: "close" | "error", listener: () => void): unknown;
 }
+
+/** A logger writes to one stream, or to a multistream's list when a file sink is configured. */
+type PinoDestination = ClosableStream | { streams: { stream: ClosableStream }[] };
 
 const openLoggers: Logger[] = [];
 
@@ -34,39 +41,34 @@ const makeLogger = async (options: LogOptions): Promise<Logger> => {
  * rotation timer stops before per-file temp-dir cleanup removes the log directory.
  */
 const closeFileStreams = async (logger: Logger): Promise<void> => {
-  const destination = (logger as unknown as Record<symbol, unknown>)[pino.symbols.streamSym] as
-    | (ClosableStream & { streams?: { stream: ClosableStream }[] })
-    | undefined;
+  const destination = (logger as unknown as Record<symbol, PinoDestination | undefined>)[
+    pino.symbols.streamSym
+  ];
   if (destination == null) return;
 
-  const candidates = Array.isArray(destination.streams)
-    ? destination.streams.map((entry) => entry.stream)
-    : [destination];
+  const candidates =
+    "streams" in destination ? destination.streams.map((entry) => entry.stream) : [destination];
 
   await Promise.all(
     candidates
       .filter(
         (stream) =>
-          typeof stream.fd === "number" &&
-          stream.fd !== 1 &&
-          stream.fd !== 2 &&
-          !stream.destroyed &&
-          typeof stream.destroy === "function",
+          typeof stream.fd === "number" && stream.fd !== 1 && stream.fd !== 2 && !stream.destroyed,
       )
       .map(
         (stream) =>
           new Promise<void>((resolve) => {
             const onDone = (): void => {
               clearTimeout(timer);
-              stream.off?.("close", onDone);
-              stream.off?.("error", onDone);
+              stream.off("close", onDone);
+              stream.off("error", onDone);
               resolve();
             };
             const timer = setTimeout(onDone, 1000);
             timer.unref();
-            stream.once?.("close", onDone);
-            stream.once?.("error", onDone);
-            stream.destroy?.();
+            stream.once("close", onDone);
+            stream.once("error", onDone);
+            stream.destroy();
           }),
       ),
   );
